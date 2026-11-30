@@ -16,6 +16,7 @@ interface TelegramConfig {
 	allowedUserId?: number;
 	lastUpdateId?: number;
 	autoConnect?: boolean;
+	proxy?: string;
 }
 
 interface TelegramApiResponse<T> {
@@ -163,6 +164,9 @@ const MAX_TEXT_CHARS = 8000;
 const PREVIEW_THROTTLE_MS = 750;
 const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
+const PROXY_PROBE_URL = "https://api.telegram.org";
+const PROXY_PROBE_TIMEOUT_MS = 4000;
+const COMMON_PROXY_PORTS = [7890, 7897, 10809, 7891, 8118, 8888, 2080, 1080, 20808, 10808];
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -301,7 +305,52 @@ export default function (pi: ExtensionAPI) {
 	let previewState: TelegramPreviewState | undefined;
 	let draftSupport: "unknown" | "supported" | "unsupported" = "unknown";
 	let nextDraftId = 0;
+	let proxyUrl: string | undefined;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
+
+	// Bun fetch supports the non-standard `proxy` option; cast keeps TS happy.
+	async function proxiedFetch(url: string, init?: RequestInit): Promise<Response> {
+		if (proxyUrl) return fetch(url, { ...init, proxy: proxyUrl } as RequestInit);
+		return fetch(url, init);
+	}
+
+	// Any HTTP response (even 4xx) through the proxy proves the tunnel works.
+	async function probeProxy(proxy: string): Promise<string | undefined> {
+		try {
+			await fetch(PROXY_PROBE_URL, { method: "HEAD", proxy, signal: AbortSignal.timeout(PROXY_PROBE_TIMEOUT_MS) } as RequestInit);
+			return proxy;
+		} catch {
+			return undefined;
+		}
+	}
+
+	async function probeDirect(): Promise<boolean> {
+		try {
+			await fetch(PROXY_PROBE_URL, { method: "HEAD", signal: AbortSignal.timeout(PROXY_PROBE_TIMEOUT_MS) });
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	// Probe common local proxy ports in parallel, first working one wins.
+	async function findLocalProxy(): Promise<string | undefined> {
+		const found = await Promise.all(COMMON_PROXY_PORTS.map((port) => probeProxy(`http://127.0.0.1:${port}`)));
+		return found.find(Boolean);
+	}
+
+	async function detectProxy(): Promise<string | undefined> {
+		// 1. A manually configured proxy is used when it answers.
+		if (config.proxy) return (await probeProxy(config.proxy)) ?? config.proxy;
+		// 2. A proxy env var means the runtime already routes https through it; keep proxyUrl unset.
+		for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) {
+			if (process.env[key]) return undefined;
+		}
+		// 3. Direct connection works? no proxy needed.
+		if (await probeDirect()) return undefined;
+		// 4. Nothing in the environment helps; probe local ports.
+		return findLocalProxy();
+	}
 
 	function allocateDraftId(): number {
 		nextDraftId = nextDraftId >= TELEGRAM_DRAFT_ID_MAX ? 1 : nextDraftId + 1;
@@ -341,7 +390,7 @@ export default function (pi: ExtensionAPI) {
 		options?: { signal?: AbortSignal },
 	): Promise<TResponse> {
 		if (!config.botToken) throw new Error("Telegram bot token is not configured");
-		const response = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
+		const response = await proxiedFetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(body),
@@ -369,7 +418,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		const buffer = await readFile(filePath);
 		form.set(fileField, new Blob([buffer]), fileName);
-		const response = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
+		const response = await proxiedFetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
 			method: "POST",
 			body: form,
 			signal: options?.signal,
@@ -386,7 +435,7 @@ export default function (pi: ExtensionAPI) {
 		const file = await callTelegram<TelegramGetFileResult>("getFile", { file_id: fileId });
 		await mkdir(TEMP_DIR, { recursive: true });
 		const targetPath = join(TEMP_DIR, `${Date.now()}-${sanitizeFileName(suggestedName)}`);
-		const response = await fetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`);
+		const response = await proxiedFetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`);
 		if (!response.ok) throw new Error(`Failed to download Telegram file: ${response.status}`);
 		const arrayBuffer = await response.arrayBuffer();
 		await writeFile(targetPath, Buffer.from(arrayBuffer));
@@ -696,7 +745,8 @@ export default function (pi: ExtensionAPI) {
 			if (!token) return;
 
 			const nextConfig: TelegramConfig = { ...config, botToken: token.trim(), autoConnect: true };
-			const response = await fetch(`https://api.telegram.org/bot${nextConfig.botToken}/getMe`);
+			proxyUrl = await detectProxy();
+			const response = await proxiedFetch(`https://api.telegram.org/bot${nextConfig.botToken}/getMe`);
 			const data = (await response.json()) as TelegramApiResponse<TelegramUser>;
 			if (!data.ok || !data.result) {
 				ctx.ui.notify(data.description || "Invalid Telegram bot token", "error");
@@ -1048,6 +1098,7 @@ export default function (pi: ExtensionAPI) {
 				`bot: ${config.botUsername ? `@${config.botUsername}` : "not configured"}`,
 				`allowed user: ${config.allowedUserId ?? "not paired"}`,
 				`polling: ${pollingPromise ? "running" : "stopped"}`,
+				`proxy: ${proxyUrl ?? "none"}`,
 				`active telegram turn: ${activeTelegramTurn ? "yes" : "no"}`,
 				`queued telegram turns: ${queuedTelegramTurns.length}`,
 				`auto-connect: ${config.autoConnect === false ? "off" : "on"}`,
