@@ -167,6 +167,10 @@ const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 const PROXY_PROBE_URL = "https://api.telegram.org";
 const PROXY_PROBE_TIMEOUT_MS = 4000;
+// Plain API calls. getUpdates passes its own signal (30s long poll), so it is exempt.
+const REQUEST_TIMEOUT_MS = 30_000;
+// File transfer bodies (upload/download); 20MB over a slow link needs more than 30s.
+const TRANSFER_TIMEOUT_MS = 120_000;
 const COMMON_PROXY_PORTS = [7890, 7897, 10809, 7891, 8118, 8888, 2080, 1080, 20808, 10808];
 
 const SYSTEM_PROMPT_SUFFIX = `
@@ -310,11 +314,14 @@ export default function (pi: ExtensionAPI) {
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
 
 	// Bun fetch supports the non-standard `proxy` option; cast keeps TS happy.
+	// Every request gets a hard deadline unless the caller brings its own signal, so a black-holed
+	// request can never park the poll loop.
 	async function proxiedFetch(url: string, init?: RequestInit): Promise<Response> {
+		const signal = init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 		// Loopback (a local ASR server) never goes through the proxy: a remote one cannot reach our
 		// 127.0.0.1, and a plain http proxy would read the API key in cleartext on the way.
-		if (proxyUrl && !isLoopbackUrl(url)) return fetch(url, { ...init, proxy: proxyUrl } as RequestInit);
-		return fetch(url, init);
+		if (proxyUrl && !isLoopbackUrl(url)) return fetch(url, { ...init, signal, proxy: proxyUrl } as RequestInit);
+		return fetch(url, { ...init, signal });
 	}
 
 	// Any HTTP response (even 4xx) through the proxy proves the tunnel works.
@@ -433,7 +440,7 @@ export default function (pi: ExtensionAPI) {
 		const response = await proxiedFetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
 			method: "POST",
 			body: form,
-			signal: options?.signal,
+			signal: options?.signal ?? AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
 		});
 		const data = (await response.json()) as TelegramApiResponse<TResponse>;
 		if (!data.ok || data.result === undefined) {
@@ -447,7 +454,9 @@ export default function (pi: ExtensionAPI) {
 		const file = await callTelegram<TelegramGetFileResult>("getFile", { file_id: fileId });
 		await mkdir(TEMP_DIR, { recursive: true });
 		const targetPath = join(TEMP_DIR, `${Date.now()}-${sanitizeFileName(suggestedName)}`);
-		const response = await proxiedFetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`);
+		const response = await proxiedFetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`, {
+			signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
+		});
 		if (!response.ok) throw new Error(`Failed to download Telegram file: ${response.status}`);
 		const arrayBuffer = await response.arrayBuffer();
 		await writeFile(targetPath, Buffer.from(arrayBuffer));
