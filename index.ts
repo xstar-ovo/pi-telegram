@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { Type } from "@sinclair/typebox";
 
 import { mdToHtml } from "./markdown.ts";
+import { isLoopbackUrl, resolveEnvProxy } from "./proxy.ts";
 
 interface TelegramConfig {
 	botToken?: string;
@@ -310,7 +311,9 @@ export default function (pi: ExtensionAPI) {
 
 	// Bun fetch supports the non-standard `proxy` option; cast keeps TS happy.
 	async function proxiedFetch(url: string, init?: RequestInit): Promise<Response> {
-		if (proxyUrl) return fetch(url, { ...init, proxy: proxyUrl } as RequestInit);
+		// Loopback (a local ASR server) never goes through the proxy: a remote one cannot reach our
+		// 127.0.0.1, and a plain http proxy would read the API key in cleartext on the way.
+		if (proxyUrl && !isLoopbackUrl(url)) return fetch(url, { ...init, proxy: proxyUrl } as RequestInit);
 		return fetch(url, init);
 	}
 
@@ -340,11 +343,20 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function detectProxy(): Promise<string | undefined> {
-		// 1. A manually configured proxy is used when it answers.
-		if (config.proxy) return (await probeProxy(config.proxy)) ?? config.proxy;
-		// 2. A proxy env var means the runtime already routes https through it; keep proxyUrl unset.
-		for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) {
-			if (process.env[key]) return undefined;
+		// 1. Manual config wins when it works; a dead one would otherwise fail every request with a
+		//    confusing proxy error, so fall back to local ports and only then keep the user's value.
+		if (config.proxy) {
+			if (await probeProxy(config.proxy)) return config.proxy;
+			return (await findLocalProxy()) ?? config.proxy;
+		}
+		// 2. Env vars, honoring NO_PROXY (`resolveEnvProxy` covers both rules: https:// ignores
+		//    HTTP_PROXY, and NO_PROXY can exclude api.telegram.org, leaving a direct connection).
+		const envProxy = resolveEnvProxy(new URL(PROXY_PROBE_URL).hostname);
+		if (envProxy) {
+			// Runtime already routes https through it; no explicit override needed.
+			if (await probeProxy(envProxy)) return undefined;
+			// A dead env proxy also poisons a direct probe, so skip straight to local ports.
+			return findLocalProxy();
 		}
 		// 3. Direct connection works? no proxy needed.
 		if (await probeDirect()) return undefined;
