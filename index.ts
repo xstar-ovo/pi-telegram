@@ -789,10 +789,13 @@ export default function (pi: ExtensionAPI) {
 
 	async function stopPolling(): Promise<void> {
 		stopTypingLoop();
-		pollingController?.abort();
-		pollingController = undefined;
-		await pollingPromise?.catch(() => undefined);
-		pollingPromise = undefined;
+		const controller = pollingController;
+		const promise = pollingPromise;
+		controller?.abort();
+		if (pollingController === controller) pollingController = undefined;
+		await promise?.catch(() => undefined);
+		// A loop may have claimed the slot while we were waiting; do not clobber it.
+		if (pollingPromise === promise) pollingPromise = undefined;
 	}
 
 	function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[]): string {
@@ -1061,11 +1064,24 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function startPolling(ctx: ExtensionContext): Promise<void> {
-		if (!config.botToken || pollingPromise) return;
-		pollingController = new AbortController();
-		pollingPromise = pollLoop(ctx, pollingController.signal).finally(() => {
-			pollingPromise = undefined;
+		// Claim the slot synchronously, before any await: detectProxy() takes seconds, and two calls
+		// overlapping there would both start a pollLoop (409 for one) and then clobber each other's
+		// teardown, leaving a running loop nobody can abort.
+		if (!config.botToken || pollingController) return;
+		const controller = new AbortController();
+		pollingController = controller;
+		pollingPromise = (async () => {
+			const detectedProxy = await detectProxy();
+			// `/telegram-disconnect` may have run while probing; do not revive polling.
+			if (controller.signal.aborted) return;
+			proxyUrl = detectedProxy;
+			if (proxyUrl) ctx.ui.notify(`Telegram: using proxy ${proxyUrl}`, "info");
+			await pollLoop(ctx, controller.signal);
+		})().finally(() => {
+			// Only the owner tears down; a newer loop keeps its own refs.
+			if (pollingController !== controller) return;
 			pollingController = undefined;
+			pollingPromise = undefined;
 			updateStatus(ctx);
 		});
 		updateStatus(ctx);
