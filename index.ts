@@ -1010,16 +1010,19 @@ export default function (pi: ExtensionAPI) {
 
 	async function pollLoop(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
 		if (!config.botToken) return;
+		// The disconnect signal fires on shutdown, never on a stalled network. Passing it alone would
+		// mean no deadline at all, so each request below also carries one of its own.
+		const deadline = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
 		try {
-			await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal });
+			await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal: deadline(REQUEST_TIMEOUT_MS) });
 		} catch {
 			// ignore
 		}
 
 		if (config.lastUpdateId === undefined) {
 			try {
-				const updates = await callTelegram<TelegramUpdate[]>("getUpdates", { offset: -1, limit: 1, timeout: 0 }, { signal });
+				const updates = await callTelegram<TelegramUpdate[]>("getUpdates", { offset: -1, limit: 1, timeout: 0 }, { signal: deadline(REQUEST_TIMEOUT_MS) });
 				const last = updates.at(-1);
 				if (last) {
 					config.lastUpdateId = last.update_id;
@@ -1040,7 +1043,8 @@ export default function (pi: ExtensionAPI) {
 						timeout: 30,
 						allowed_updates: ["message", "edited_message"],
 					},
-					{ signal },
+					// 30s long poll plus slack; without this a silent tunnel parks the loop forever.
+					{ signal: deadline(2 * REQUEST_TIMEOUT_MS) },
 				);
 				for (const update of updates) {
 					config.lastUpdateId = update.update_id;
