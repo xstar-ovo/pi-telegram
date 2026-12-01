@@ -9,6 +9,7 @@ import { Type } from "@sinclair/typebox";
 
 import { mdToHtml } from "./markdown.ts";
 import { isLoopbackUrl, resolveEnvProxy } from "./proxy.ts";
+import { transcribeAudio, type AsrConfig } from "./transcribe.ts";
 
 interface TelegramConfig {
 	botToken?: string;
@@ -17,6 +18,8 @@ interface TelegramConfig {
 	allowedUserId?: number;
 	lastUpdateId?: number;
 	autoConnect?: boolean;
+	/** Voice/audio transcription; when absent, audio files are only passed through as paths. */
+	asr?: AsrConfig;
 	proxy?: string;
 }
 
@@ -125,6 +128,7 @@ interface DownloadedTelegramFile {
 	fileName: string;
 	isImage: boolean;
 	mimeType?: string;
+	transcript?: string;
 }
 
 interface PendingTelegramTurn {
@@ -167,6 +171,9 @@ const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 const PROXY_PROBE_URL = "https://api.telegram.org";
 const PROXY_PROBE_TIMEOUT_MS = 4000;
+const ASR_TIMEOUT_MS = 120_000;
+const DEFAULT_ASR_BASE_URL = "https://api.groq.com/openai/v1";
+const DEFAULT_ASR_MODEL = "whisper-large-v3-turbo";
 // Plain API calls. getUpdates passes its own signal (30s long poll), so it is exempt.
 const REQUEST_TIMEOUT_MS = 30_000;
 // File transfer bodies (upload/download); 20MB over a slow link needs more than 30s.
@@ -749,11 +756,32 @@ export default function (pi: ExtensionAPI) {
 		return files;
 	}
 
-	async function buildTelegramFiles(messages: TelegramMessage[]): Promise<DownloadedTelegramFile[]> {
+function isAudioFile(file: DownloadedTelegramFile): boolean {
+	if (file.mimeType?.toLowerCase().startsWith("audio/")) return true;
+	return /\.(ogg|oga|opus|mp3|m4a|wav|flac|aac)$/i.test(file.fileName);
+}
+
+	async function buildTelegramFiles(messages: TelegramMessage[], ctx: ExtensionContext): Promise<DownloadedTelegramFile[]> {
 		const downloaded: DownloadedTelegramFile[] = [];
 		for (const file of collectTelegramFileInfos(messages)) {
 			const path = await downloadTelegramFile(file.file_id, file.fileName);
-			downloaded.push({ path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType });
+			const saved: DownloadedTelegramFile = { path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType };
+			if (config.asr && isAudioFile(saved)) {
+				try {
+					// ASR must never stall polling: stop on session shutdown, or after ASR_TIMEOUT_MS.
+					const deadline = AbortSignal.timeout(ASR_TIMEOUT_MS);
+					const signal = pollingController ? AbortSignal.any([pollingController.signal, deadline]) : deadline;
+					saved.transcript = await transcribeAudio(path, saved.fileName, config.asr, proxiedFetch, signal);
+				} catch (error) {
+					// Best-effort: the turn still goes through with the file path, but say why.
+					const reason = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(
+						`Telegram ASR failed for ${saved.fileName}: ${reason}. Sending the file path instead of a transcript.`,
+						"warning",
+					);
+				}
+			}
+			downloaded.push(saved);
 		}
 		return downloaded;
 	}
@@ -806,17 +834,22 @@ export default function (pi: ExtensionAPI) {
 				summary += `\n- ${file.path}`;
 			}
 		}
+		for (const file of files) {
+			if (!file.transcript) continue;
+			summary += `\nTranscript of ${file.path}:\n${file.transcript}`;
+		}
 		return summary;
 	}
 
 	async function createTelegramTurn(
 		messages: TelegramMessage[],
+		ctx: ExtensionContext,
 		historyTurns: PendingTelegramTurn[] = [],
 	): Promise<PendingTelegramTurn> {
 		const firstMessage = messages[0];
 		if (!firstMessage) throw new Error("Missing Telegram message for turn creation");
 		const rawText = messages.map((message) => (message.text || message.caption || "").trim()).filter(Boolean).join("\n\n");
-		const files = await buildTelegramFiles(messages);
+		const files = await buildTelegramFiles(messages, ctx);
 		const content: Array<TextContent | ImageContent> = [];
 		let prompt = `${TELEGRAM_PREFIX}`;
 
@@ -836,6 +869,10 @@ export default function (pi: ExtensionAPI) {
 			for (const file of files) {
 				prompt += `\n- ${file.path}`;
 			}
+		}
+		for (const file of files) {
+			if (!file.transcript) continue;
+			prompt += `\n\nTranscription of the voice message ${file.path}:\n${file.transcript}`;
 		}
 		content.push({ type: "text", text: prompt });
 
@@ -961,7 +998,7 @@ export default function (pi: ExtensionAPI) {
 
 		const historyTurns = preserveQueuedTurnsAsHistory ? queuedTelegramTurns.splice(0) : [];
 		preserveQueuedTurnsAsHistory = false;
-		const turn = await createTelegramTurn(messages, historyTurns);
+		const turn = await createTelegramTurn(messages, ctx, historyTurns);
 		queuedTelegramTurns.push(turn);
 		if (ctx.isIdle()) {
 			startTypingLoop(ctx, turn.chatId);
@@ -1140,11 +1177,34 @@ export default function (pi: ExtensionAPI) {
 				`allowed user: ${config.allowedUserId ?? "not paired"}`,
 				`polling: ${pollingPromise ? "running" : "stopped"}`,
 				`proxy: ${proxyUrl ?? "none"}`,
+				`asr: ${config.asr ? `${config.asr.model} @ ${config.asr.baseUrl}` : "off"}`,
 				`active telegram turn: ${activeTelegramTurn ? "yes" : "no"}`,
 				`queued telegram turns: ${queuedTelegramTurns.length}`,
 				`auto-connect: ${config.autoConnect === false ? "off" : "on"}`,
 			];
 			ctx.ui.notify(status.join(" | "), "info");
+		},
+	});
+
+	pi.registerCommand("telegram-asr", {
+		description: "Configure voice message transcription (OpenAI-compatible ASR endpoint)",
+		handler: async (_args, ctx) => {
+			const baseUrl = await ctx.ui.input("ASR base URL", config.asr?.baseUrl ?? DEFAULT_ASR_BASE_URL);
+			if (baseUrl === undefined) return;
+			const apiKey = await ctx.ui.input("ASR API key", "empty = keep current");
+			if (apiKey === undefined) return;
+			const model = await ctx.ui.input("ASR model", config.asr?.model ?? "whisper-large-v3-turbo");
+			if (model === undefined) return;
+			const language = await ctx.ui.input("Language hint (empty = auto)", config.asr?.language ?? "e.g. zh");
+			if (language === undefined) return;
+			config.asr = {
+				baseUrl: baseUrl.trim() || config.asr?.baseUrl || DEFAULT_ASR_BASE_URL,
+				apiKey: apiKey.trim() || config.asr?.apiKey || "",
+				model: model.trim() || config.asr?.model || DEFAULT_ASR_MODEL,
+				language: language?.trim() || undefined,
+			};
+			await writeConfig(config);
+			ctx.ui.notify(`Telegram ASR: ${config.asr.model} @ ${config.asr.baseUrl} (lang: ${config.asr.language ?? "auto"})`, "info");
 		},
 	});
 
