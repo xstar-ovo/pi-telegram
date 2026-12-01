@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { hostBypassesProxy, isLoopbackUrl, matchesNoProxy, normalizeProxyUrl, resolveEnvProxy } from "./proxy.ts";
+import {
+	hostBypassesProxy,
+	isLoopbackUrl,
+	matchesNoProxy,
+	normalizeProxyUrl,
+	resolveEnvProxy,
+	resolveProxyFor,
+} from "./proxy.ts";
 
 const HOST = "api.telegram.org";
 const env = (vars: Record<string, string | undefined>) => vars;
@@ -40,6 +47,19 @@ test("normalizeProxyUrl keeps existing schemes", () => {
 	expect(normalizeProxyUrl(" http://a:1 ")).toBe("http://a:1");
 	expect(normalizeProxyUrl("socks5h://a:1")).toBe("socks5h://a:1");
 	expect(normalizeProxyUrl("a:1")).toBe("http://a:1");
+});
+
+test("resolveProxyFor: config > env > direct, loopback always direct", () => {
+	const proxyEnv = env({ HTTPS_PROXY: "env:1" });
+	const url = "https://api.telegram.org";
+	expect(resolveProxyFor(url, "127.0.0.1:20808", proxyEnv)).toBe("http://127.0.0.1:20808");
+	expect(resolveProxyFor(url, "  ", proxyEnv)).toBe("http://env:1");
+	expect(resolveProxyFor(url, undefined, env({}))).toBeUndefined();
+	// 配置或环境代理都不影响本机目标
+	expect(resolveProxyFor("http://127.0.0.1:8000/v1", "127.0.0.1:20808", proxyEnv)).toBeUndefined();
+	expect(resolveProxyFor("http://localhost:8000/v1", undefined, proxyEnv)).toBeUndefined();
+	// NO_PROXY 仍然对 Telegram 生效
+	expect(resolveProxyFor(url, undefined, env({ HTTPS_PROXY: "env:1", NO_PROXY: "api.telegram.org" }))).toBeUndefined();
 });
 
 test("isLoopbackUrl catches local targets only", () => {

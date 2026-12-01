@@ -10,6 +10,7 @@ pi 的 Telegram 私聊桥接扩展。
 - 会话启动时自动连接；`/telegram-disconnect` 可退出，直到再次 `/telegram-connect`。
 - 超过 8000 字符的回复作为一个 `.md` 文档发送，而不是拆成很多条消息。
 - bot token 冲突（另一个 pi 实例在轮询同一个 bot）时先退避重试，连续多次仍冲突才停止轮询。
+- 代理不做自动探测：`/telegram-proxy` 写进配置文件（或环境变量），状态里标明来源。
 - 语音消息可通过任意 OpenAI 兼容的 `/audio/transcriptions` 接口转写（语言提示可选，留空自动识别）。
 
 ## 安装
@@ -51,24 +52,35 @@ pi -e git:github.com/xstar-ovo/pi-telegram@custom
 ~/.pi/agent/telegram.json
 ```
 
-### 代理（可选，一般不用管）
+### 代理（可选）
 
-扩展每次启动时按下面的顺序决定走不走代理，都不需要手动配置：
+扩展**不做任何探测**：不扫本机端口，也不靠“先连一下看看通不通”来选代理。代理只按下面的顺序取一个值，取到就一直用它：
 
-1. 配置文件里的 `proxy` 字段（手动指定，最高优先级，但会先探测一次）；
-2. 环境变量 `HTTPS_PROXY` / `ALL_PROXY`（运行时自动生效；`HTTP_PROXY` 只管 `http://`，不会用于 Telegram；`NO_PROXY` 命中 `api.telegram.org` 时视为直连）；
-3. 直连能否连通；
-4. 最后并行探测本机常见代理端口（`7890`、`7897`、`10809`、`10808`、`1080`、`2080`、`8118`、`8888` 等）。
+1. `telegram.json` 里的 `proxy` 字段（用 `/telegram-proxy` 写入，优先级最高）；
+2. 环境变量 `HTTPS_PROXY` / `ALL_PROXY`（`HTTP_PROXY` 只管 `http://`，不会用于 Telegram；`NO_PROXY` 命中 `api.telegram.org` 时视为直连）；
+3. 都没有就直连。
 
-手动指定的代理探测不通时，会先尝试第 4 步的本机端口；仍找不到才回退到 `proxy` 字段的值。`/telegram-status` 里的 `proxy:` 显示的是实际在用的地址。
+```bash
+/telegram-proxy
+```
 
-探测只在会话启动时做一次，但轮询连续失败 3 次后会重新探测一次：先启动 pi 后开代理、或代理换了端口，都能自己恢复，不用重启。轮询失败期间状态条会显示失败原因（而不是回写成“已连接”）。
+输入代理地址即可（裸写 `127.0.0.1:20808` 会自动补成 `http://`）；**留空 = 清除代理、改回直连**；按 Esc 取消。保存前会做一次约 8 秒的连通性验证，只用于提示——**即使验证不通也照原样保存**，不会替你换成别的地址。保存后立即对后续请求生效，不用重启 pi。
 
-如需手动指定，编辑配置文件：
+`/telegram-status` 的 `proxy:` 会标注来源：
+
+```text
+proxy: http://127.0.0.1:20808 (config)
+proxy: http://127.0.0.1:20808 (env)
+proxy: none
+```
+
+也可以直接编辑配置文件：
 
 ```json
-{ "proxy": "http://127.0.0.1:7890" }
+{ "proxy": "http://127.0.0.1:20808" }
 ```
+
+轮询失败时状态条会显示失败原因（而不是回写成“已连接”）。单次连接抖动（Bun 统一报 `fetch failed`）会立刻重试一次；仍失败则每 3 秒重试。代理失效时不会自动换地址——改端口或换节点后重跑 `/telegram-proxy` 即可。
 
 ## 语音转写（可选）
 
@@ -86,7 +98,7 @@ pi -e git:github.com/xstar-ovo/pi-telegram@custom
 - 火山方舟：`https://ark.cn-beijing.volces.com/api/v3` + `doubao-seed-asr-1-0`（方舟 API Key，不是语音控制台的 AppID/Access Token）
 - 本地：`http://127.0.0.1:8000/v1` + `Systran/faster-whisper-small`
 
-`127.0.0.1` / `localhost` / `[::1]` 的目标不会走 pi-telegram 自己探测到的代理（远程代理够不到你本机，普通 http 代理还会让 API Key 明文过一跳）。但如果代理来自环境变量，运行时仍会把本机请求也送过去；用本地 ASR 时请在 `NO_PROXY` 里加上 `127.0.0.1,localhost`——Bun 对显式 `proxy` 参数同样遵守 `NO_PROXY`。
+`127.0.0.1` / `localhost` / `[::1]` 的目标永远直连：无论代理来自 `/telegram-proxy` 还是环境变量（远程代理够不到你本机，普通 http 代理还会让 API Key 明文过一跳），`NO_PROXY` 不需要为本机地址额外配置。
 
 配置后，转写结果会作为文本拼进 prompt。转写失败不会阻断该轮对话：改为直接传递文件路径，并在 pi 界面弹出警告说明失败原因（URL、API key、网络或超时），便于判断是配置问题还是音频本身。
 

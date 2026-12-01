@@ -50,3 +50,19 @@ export function isLoopbackUrl(url: string): boolean {
 		return false;
 	}
 }
+
+/** 实际使用的代理：显式配置 > 环境变量 > 直连；回环地址永远直连。不做任何探测。 */
+export function resolveProxyFor(
+	url: string,
+	configured: string | undefined,
+	env: Record<string, string | undefined> = process.env,
+): string | undefined {
+	if (isLoopbackUrl(url)) return undefined;
+	const explicit = configured?.trim();
+	if (explicit) return normalizeProxyUrl(explicit);
+	try {
+		return resolveEnvProxy(new URL(url).hostname, env);
+	} catch {
+		return undefined;
+	}
+}
