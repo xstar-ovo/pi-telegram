@@ -85,7 +85,7 @@ function renderTable(header: string[], rows: string[][]): string {
 	const format = (row: string[]): string =>
 		row.map((cell, i) => cell + " ".repeat(Math.max(0, (widths[i] ?? 0) - cellWidth(cell)))).join("  ").trimEnd();
 	const ruler = widths.map((w) => "-".repeat(w)).join("  ");
-	// shortcut: 宽表格在手机上会换行；这一步只在 sendRichMessage 失败后才会跑到。
+	// shortcut: 宽表格在手机上会换行，用户反馈表格难读时升级为逐行分条或转置渲染；这一步只在 sendRichMessage 失败后才会跑到。
 	return `<pre>${escapeHtml([format(grid[0] ?? []), ruler, ...grid.slice(1).map(format)].join("\n"))}</pre>`;
 }
 
