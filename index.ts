@@ -8,7 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { Type } from "@sinclair/typebox";
 
 import { mdToHtml } from "./markdown.ts";
-import { normalizeProxyUrl, resolveProxyFor } from "./proxy.ts";
+import { normalizeProxyUrl, resolveProxyFor, withLoopbackNoProxy } from "./proxy.ts";
 import { transcribeAudio, type AsrConfig } from "./transcribe.ts";
 
 interface TelegramConfig {
@@ -307,6 +307,13 @@ async function writeConfig(config: TelegramConfig): Promise<void> {
 }
 
 export default function (pi: ExtensionAPI) {
+	// Bun 的隐式 env 代理关不掉：fetch 传 `proxy: undefined` 或空串都仍会让请求过代理。
+	// 回环地址只能靠 NO_PROXY 才能真直连（否则本地 ASR 的明文 Bearer key 会被送进代理）。
+	// 运行时改这个变量，下一次 fetch 就生效。
+	const noProxy = withLoopbackNoProxy(process.env);
+	process.env.NO_PROXY = noProxy;
+	process.env.no_proxy = noProxy;
+
 	let config: TelegramConfig = {};
 	let pollingController: AbortController | undefined;
 	let pollingPromise: Promise<void> | undefined;
@@ -326,9 +333,10 @@ export default function (pi: ExtensionAPI) {
 	// 代理只认显式配置（`proxy` 字段）或环境变量：不探测、不扫端口、失败后也不换代理（见 proxy.ts）。
 	// 猜出来的代理会让“为什么走这个地址”变得不可解释；状态条因此标明来源。
 	function proxyDescription(): string {
-		const proxy = resolveProxyFor(PROXY_CHECK_URL, config.proxy);
-		if (!proxy) return "none";
-		return config.proxy?.trim() ? `${proxy} (config)` : `${proxy} (env)`;
+		const configured = config.proxy?.trim();
+		const proxy = resolveProxyFor(PROXY_CHECK_URL, configured);
+		if (!proxy) return configured ? "none (NO_PROXY)" : "none";
+		return configured ? `${proxy} (config)` : `${proxy} (env)`;
 	}
 
 	// Bun 的 fetch 支持非标准的 `proxy` 选项；用类型断言让 TS 通过。
@@ -1219,16 +1227,21 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			if (!trimmed) {
 				delete config.proxy;
 				await writeConfig(config);
-				ctx.ui.notify("Telegram proxy cleared: direct connection", "info");
+				ctx.ui.notify(`Telegram proxy cleared: ${proxyDescription()}`, "info");
 				return;
 			}
 			const value = normalizeProxyUrl(trimmed);
+			// Bun 只支持 http(s) 代理；socks 存进去只会让桥接永久报 UnsupportedProxyProtocol。
+			if (!/^https?:\/\//i.test(value)) {
+				ctx.ui.notify(`Telegram proxy must be an http(s) URL, got: ${value}`, "error");
+				return;
+			}
 			// 先验证再保存，但结果只用来提示：不通也照原样写入，不自动改选别的地址。
 			const reachable = await checkProxy(value);
 			config.proxy = value;
 			await writeConfig(config);
 			ctx.ui.notify(
-				reachable ? `Telegram proxy: ${value}` : `Telegram proxy saved but not reachable right now: ${value}`,
+				reachable ? `Telegram proxy: ${value}` : `Telegram proxy saved but not reachable right now: ${value} (re-run /telegram-proxy to change it)`,
 				reachable ? "info" : "warning",
 			);
 		},

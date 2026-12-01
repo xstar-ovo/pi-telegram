@@ -6,6 +6,7 @@ import {
 	normalizeProxyUrl,
 	resolveEnvProxy,
 	resolveProxyFor,
+	withLoopbackNoProxy,
 } from "./proxy.ts";
 
 const HOST = "api.telegram.org";
@@ -38,9 +39,27 @@ test("NO_PROXY opts the host out", () => {
 });
 
 test("matchesNoProxy handles ports and empty entries", () => {
-	expect(matchesNoProxy(HOST, "api.telegram.org:443")).toBe(true);
+	expect(matchesNoProxy(HOST, "api.telegram.org:443", "443")).toBe(true);
+	// Bun 对端口敏感：条目带端口时端口不同就不能绕过
+	expect(matchesNoProxy(HOST, "api.telegram.org:9999", "443")).toBe(false);
+	expect(matchesNoProxy(HOST, "api.telegram.org", "443")).toBe(true);
 	expect(matchesNoProxy(HOST, "")).toBe(false);
 	expect(hostBypassesProxy(HOST, env({}))).toBe(false);
+});
+
+test("matchesNoProxy keeps IPv6 entries intact", () => {
+	expect(matchesNoProxy("[::1]", "::1")).toBe(true);
+	expect(matchesNoProxy("[::1]", "[::1]")).toBe(true);
+	expect(matchesNoProxy("[::1]", "[::1]:8000", "8000")).toBe(true);
+	expect(matchesNoProxy("[::1]", "[::1]:8000", "8001")).toBe(false);
+	expect(matchesNoProxy("[2001:db8::5]", "2001:db8::5")).toBe(true);
+	expect(matchesNoProxy(HOST, "2001:db8::5")).toBe(false);
+});
+
+test("withLoopbackNoProxy keeps user entries, dedupes, never drops them", () => {
+	expect(withLoopbackNoProxy({})).toBe("127.0.0.1,localhost,[::1]");
+	expect(withLoopbackNoProxy({ NO_PROXY: "corp.example", no_proxy: "corp.example" })).toBe("corp.example,127.0.0.1,localhost,[::1]");
+	expect(withLoopbackNoProxy({ NO_PROXY: "a, 127.0.0.1" })).toBe("a,127.0.0.1,localhost,[::1]");
 });
 
 test("normalizeProxyUrl keeps existing schemes", () => {
@@ -60,6 +79,37 @@ test("resolveProxyFor: config > env > direct, loopback always direct", () => {
 	expect(resolveProxyFor("http://localhost:8000/v1", undefined, proxyEnv)).toBeUndefined();
 	// NO_PROXY 仍然对 Telegram 生效
 	expect(resolveProxyFor(url, undefined, env({ HTTPS_PROXY: "env:1", NO_PROXY: "api.telegram.org" }))).toBeUndefined();
+});
+
+test("resolveProxyFor: NO_PROXY wins over the configured proxy (Bun does the same)", () => {
+	const url = "https://api.telegram.org";
+	expect(resolveProxyFor(url, "127.0.0.1:20808", env({ NO_PROXY: "api.telegram.org" }))).toBeUndefined();
+	expect(resolveProxyFor(url, "127.0.0.1:20808", env({ NO_PROXY: "*.telegram.org" }))).toBeUndefined();
+	// 端口不匹配的条目不算绕过（Bun 也是这么判的）
+	expect(resolveProxyFor(url, "127.0.0.1:20808", env({ NO_PROXY: "api.telegram.org:9999" }))).toBe("http://127.0.0.1:20808");
+});
+
+test("resolveProxyFor: socks5 is ignored, not handed to fetch", () => {
+	const url = "https://api.telegram.org";
+	// 显式传 socks5 给 Bun 会 UnsupportedProxyProtocol；它自己的隐式 ALL_PROXY 是照常直连
+	expect(resolveProxyFor(url, "socks5://127.0.0.1:1080", env({}))).toBeUndefined();
+	expect(resolveProxyFor(url, undefined, env({ ALL_PROXY: "socks5://127.0.0.1:1080" }))).toBeUndefined();
+	expect(resolveProxyFor(url, undefined, env({ HTTPS_PROXY: "socks5h://127.0.0.1:1080" }))).toBeUndefined();
+});
+
+test("resolveProxyFor: http targets use HTTP_PROXY, not HTTPS_PROXY", () => {
+	const lan = "http://192.168.1.5:8000/v1";
+	expect(resolveProxyFor(lan, undefined, env({ HTTPS_PROXY: "env:1" }))).toBeUndefined();
+	expect(resolveProxyFor(lan, undefined, env({ HTTP_PROXY: "http:1" }))).toBe("http://http:1");
+	expect(resolveProxyFor(lan, undefined, env({ ALL_PROXY: "all:1" }))).toBe("http://all:1");
+	expect(resolveProxyFor("https://api.telegram.org", undefined, env({ HTTP_PROXY: "http:1" }))).toBeUndefined();
+});
+
+test("matchesNoProxy understands *.suffix and host case", () => {
+	expect(matchesNoProxy("API.Telegram.org", "api.telegram.org")).toBe(true);
+	expect(matchesNoProxy("api.telegram.org", "*.telegram.org")).toBe(true);
+	expect(matchesNoProxy("api.telegram.org", "*.org")).toBe(true);
+	expect(matchesNoProxy("api.telegram.org", "*.example.com")).toBe(false);
 });
 
 test("isLoopbackUrl catches local targets only", () => {

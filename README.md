@@ -56,15 +56,18 @@ pi -e git:github.com/xstar-ovo/pi-telegram@custom
 
 扩展**不做任何探测**：不扫本机端口，也不靠“先连一下看看通不通”来选代理。代理只按下面的顺序取一个值，取到就一直用它：
 
-1. `telegram.json` 里的 `proxy` 字段（用 `/telegram-proxy` 写入，优先级最高）；
-2. 环境变量 `HTTPS_PROXY` / `ALL_PROXY`（`HTTP_PROXY` 只管 `http://`，不会用于 Telegram；`NO_PROXY` 命中 `api.telegram.org` 时视为直连）；
-3. 都没有就直连。
+1. `NO_PROXY` / `no_proxy` 命中目标主机 → 直连（**这一条优先于下面的配置**，Bun 对显式 `proxy` 参数同样执行 `NO_PROXY`）；
+2. `telegram.json` 里的 `proxy` 字段（用 `/telegram-proxy` 写入）；
+3. 环境变量：`https://` 目标看 `HTTPS_PROXY`，`http://` 目标看 `HTTP_PROXY`，两者都会回退到 `ALL_PROXY`；
+4. 都没有就直连。
+
+回环地址（`127.0.0.1` / `localhost` / `[::1]`，例如本地 ASR 服务）永远直连：扩展启动时会把它们追加进 `NO_PROXY`，因为 Bun 的隐式环境变量代理无法用 fetch 选项关掉，只有 `NO_PROXY` 能让本机请求真直连（避免明文 API Key 过一跳代理）。
 
 ```bash
 /telegram-proxy
 ```
 
-输入代理地址即可（裸写 `127.0.0.1:20808` 会自动补成 `http://`）；**留空 = 清除代理、改回直连**；按 Esc 取消。保存前会做一次约 8 秒的连通性验证，只用于提示——**即使验证不通也照原样保存**，不会替你换成别的地址。保存后立即对后续请求生效，不用重启 pi。
+输入代理地址即可（裸写 `127.0.0.1:20808` 会自动补成 `http://`）；**留空 = 清除代理、改回直连**；按 Esc 取消。只接受 `http://` / `https://` 代理：Bun 不支持 `socks5://`，存进去只会让桥接每次报 `UnsupportedProxyProtocol`，所以命令会直接拒收。保存前会做一次约 8 秒的连通性验证，只用于提示——**即使验证不通也照原样保存**，不会替你换成别的地址。保存后立即对后续请求生效，不用重启 pi。
 
 `/telegram-status` 的 `proxy:` 会标注来源：
 
@@ -72,6 +75,7 @@ pi -e git:github.com/xstar-ovo/pi-telegram@custom
 proxy: http://127.0.0.1:20808 (config)
 proxy: http://127.0.0.1:20808 (env)
 proxy: none
+proxy: none (NO_PROXY)
 ```
 
 也可以直接编辑配置文件：
