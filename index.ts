@@ -267,7 +267,8 @@ function chunkParagraphs(text: string): string[] {
 				continue;
 			}
 			for (let i = 0; i < line.length; i += MAX_MESSAGE_LENGTH) {
-				lineChunks.push(line.slice(i, i + MAX_MESSAGE_LENGTH));
+				// 按码点切，别把 emoji 的代理对劈成两半（Telegram 会报 UTF-8 错误）。
+				lineChunks.push(Array.from(line).slice(i, i + MAX_MESSAGE_LENGTH).join(""));
 			}
 		}
 		if (lineCurrent.length > 0) lineChunks.push(lineCurrent);
@@ -564,19 +565,24 @@ export default function (pi: ExtensionAPI) {
 			return false;
 		}
 		if (state.mode === "draft") {
-			await sendFormatted(chatId, finalText);
+			// 草稿也只走“富文本 → HTML → 纯文本”这一条路；太长就退回分条发送。
+			await sendFormatted(chatId, finalText).catch(() => sendTextReply(chatId, 0, finalText));
 			await clearPreview(chatId);
 			return true;
 		}
 		previewState = undefined;
 		if (state.messageId !== undefined) {
 			// 预览是以纯文本流式发出的；轮次结束后重新渲染一次。
-			await callTelegram("editMessageText", {
-				chat_id: chatId,
-				message_id: state.messageId,
-				text: mdToHtml(finalText),
-				parse_mode: "HTML",
-			}).catch(() => undefined);
+			const edit = (payload: Record<string, unknown>) =>
+				callTelegram("editMessageText", { chat_id: chatId, message_id: state.messageId, ...payload }).then(
+					() => true,
+					() => false,
+				);
+			// rich 不行就退回 HTML：否则这条消息永远停在纯文本的 `**bold**` 上。
+			if (!(await edit({ rich_message: { markdown: finalText } }))) {
+				const html = mdToHtml(finalText);
+				if (html.length <= MAX_MESSAGE_LENGTH) await edit({ text: html, parse_mode: "HTML" });
+			}
 		}
 		return state.messageId !== undefined;
 	}
@@ -600,18 +606,31 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// 否则 Markdown 会在 Telegram 里显示成字面的 "**bold**"。这里做转义与格式化，
-	// 若 Telegram 拒收 HTML（例如分块后标签未闭合）则退回纯文本。
+	// Rich Message 原生渲染标题、列表、表格和代码块；失败退回 HTML，再失败退回纯文本。
 	async function sendFormatted(chatId: number, text: string): Promise<TelegramSentMessage> {
 		try {
-			return await callTelegram<TelegramSentMessage>("sendMessage", {
+			return await callTelegram<TelegramSentMessage>("sendRichMessage", {
 				chat_id: chatId,
-				text: mdToHtml(text),
-				parse_mode: "HTML",
+				rich_message: { markdown: text },
 			});
 		} catch {
-			return await callTelegram<TelegramSentMessage>("sendMessage", { chat_id: chatId, text });
+			// 服务端不支持时退回 HTML。
 		}
+		// 转义和标签会让文本变长（`<` 一个变四个），超过 4096 的 HTML 必然 400，直接交给上层分块。
+		const html = mdToHtml(text);
+		if (html.length <= MAX_MESSAGE_LENGTH) {
+			try {
+				return await callTelegram<TelegramSentMessage>("sendMessage", {
+					chat_id: chatId,
+					text: html,
+					parse_mode: "HTML",
+				});
+			} catch {
+				// 标签未闭合等服务端拒收情形
+			}
+		}
+		if (text.length > MAX_MESSAGE_LENGTH) throw new Error("reply too long for a single message");
+		return await callTelegram<TelegramSentMessage>("sendMessage", { chat_id: chatId, text });
 	}
 
 	async function sendTextReply(chatId: number, _replyToMessageId: number, text: string): Promise<number | undefined> {
@@ -621,6 +640,14 @@ export default function (pi: ExtensionAPI) {
 				return undefined;
 			} catch {
 				// 分块发送总比把文本丢掉好。
+			}
+		} else {
+			try {
+				// 整条发送时表格和代码块不会被切坏；分块只是兜底。
+				const sent = await sendFormatted(chatId, text);
+				return sent.message_id;
+			} catch {
+				// 走下面的分块路径。
 			}
 		}
 		const chunks = chunkParagraphs(text);

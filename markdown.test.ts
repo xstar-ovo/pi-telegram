@@ -31,6 +31,12 @@ test("mixed text keeps order", () => {
 	expect(mdToHtml("see **this** and `that`")).toBe("see <b>this</b> and <code>that</code>");
 });
 
+test("markdown inside inline code stays literal", () => {
+	expect(mdToHtml("`*args, **kwargs`")).toBe("<code>*args, **kwargs</code>");
+	expect(mdToHtml("`**a**`")).toBe("<code>**a**</code>");
+	expect(mdToHtml("**a** `~~b~~` [x](https://e.com)")).toBe('<b>a</b> <code>~~b~~</code> <a href="https://e.com">x</a>');
+});
+
 test("table becomes one aligned pre block, cjk counted as two columns", () => {
 	const md = "| Name | 值 |\n| --- | :-: |\n| a | 中文 |\n| bbb | x |";
 	expect(mdToHtml(md)).toBe("<pre>Name  值\n----  ----\na     中文\nbbb   x</pre>");
@@ -43,4 +49,49 @@ test("text around a table survives", () => {
 test("pipes inside fences and lone pipes stay literal", () => {
 	expect(mdToHtml("```\n| a | b |\n| - | - |\n```")).toBe("<pre><code>| a | b |\n| - | - |</code></pre>");
 	expect(mdToHtml("a | b")).toBe("a | b");
+});
+
+// 下面每条都对应一次“整条 HTML 被 Telegram 拒收”或“内容被吃掉”的真实 bug。
+test("markdown inside a link url stays literal", () => {
+	expect(mdToHtml("[x](https://e.com/**a**)")).toBe('<a href="https://e.com/**a**">x</a>');
+	expect(mdToHtml("[x](https://e.com/~~a~~)")).toBe('<a href="https://e.com/~~a~~">x</a>');
+	expect(mdToHtml("[x](https://e.com/a\"b)")).toBe('<a href="https://e.com/a&quot;b">x</a>');
+});
+
+test("nested emphasis never crosses tags", () => {
+	expect(mdToHtml("***a***")).toBe("<b><i>a</i></b>");
+	expect(mdToHtml("**a `b` c**")).toBe("<b>a <code>b</code> c</b>");
+});
+
+test("url parens and image syntax", () => {
+	expect(mdToHtml("[x](https://en.wikipedia.org/wiki/Foo_(bar))")).toBe(
+		'<a href="https://en.wikipedia.org/wiki/Foo_(bar)">x</a>',
+	);
+	expect(mdToHtml("![alt](https://e.com/a.png)")).toBe('<a href="https://e.com/a.png">alt</a>');
+});
+
+test("backtick runs of any length", () => {
+	expect(mdToHtml("``a``")).toBe("<code>a</code>");
+	expect(mdToHtml("````\ncode\n````")).toBe("<pre><code>code</code></pre>");
+	expect(mdToHtml("Use ```code``` here")).toBe("Use <code>code</code> here");
+});
+
+test("asterisks that cannot be emphasis stay literal", () => {
+	expect(mdToHtml("2*3*4 and *it*")).toBe("2*3*4 and <i>it</i>");
+	expect(mdToHtml("a * b * c")).toBe("a * b * c");
+});
+
+test("a rule after a pipe line is not a table", () => {
+	expect(mdToHtml("use `a|b` here\n---")).toBe("use <code>a|b</code> here\n---");
+});
+
+test("table stops at the first row with the wrong column count", () => {
+	expect(mdToHtml("| a | b |\n|---|---|\n| 1 | 2 |\nThe pipe | symbol is fine")).toBe(
+		"<pre>a  b\n-  -\n1  2</pre>\nThe pipe | symbol is fine",
+	);
+});
+
+test("escaped pipes and pipes inside code stay in one cell", () => {
+	expect(mdToHtml("| a | b |\n|---|---|\n| x \\| y | z |")).toBe("<pre>a      b\n-----  -\nx | y  z</pre>");
+	expect(mdToHtml("| a | b |\n|---|---|\n| `x|y` | z |")).toBe("<pre>a      b\n-----  -\n`x|y`  z</pre>");
 });

@@ -6,7 +6,7 @@ pi 的 Telegram 私聊桥接扩展。
 
 本仓库是 [badlogic/pi-telegram](https://github.com/badlogic/pi-telegram) 的 fork（`custom` 分支），新增了：
 
-- Markdown 回复渲染为 Telegram HTML（粗体、代码、链接、标题、删除线），Telegram 拒绝该 HTML 时自动回退为纯文本。
+- Markdown 回复以 Telegram Rich Message 发送，原生渲染标题、列表、表格、代码块和引用；服务端不支持时回退为 HTML（粗体、代码、链接、标题、删除线），再失败回退纯文本。
 - 会话启动时自动连接；`/telegram-disconnect` 可退出，直到再次 `/telegram-connect`。
 - 超过 8000 字符的回复作为一个 `.md` 文档发送，而不是拆成很多条消息。
 - bot token 冲突（另一个 pi 实例在轮询同一个 bot）时先退避重试，连续多次仍冲突才停止轮询。
@@ -192,7 +192,8 @@ pi 生成回复时，扩展会把助手文本的预览持续推送到 Telegram�
 
 - 同一时间只应有一个 pi 会话连接该 bot
 - 回复以普通 Telegram 消息发送，不是引用回复
-- 长回复按 Telegram 4096 字符上限拆分
+- 不超过 8000 字符的回复整条发送（Rich Message 单条上限 32768 字符）；更长的作为 `.md` 文件发送，文件发送失败时才按 4096 字符拆分
+- Rich Message 需要较新的 Telegram 客户端，服务端拒绝时会自动降级为 HTML/纯文本
 - 发出去的文件通过 `telegram_attach` 发送
 
 ## 许可
