@@ -179,6 +179,10 @@ const REQUEST_TIMEOUT_MS = 30_000;
 // 文件传输体（上传/下载）；慢速链路上 20MB 需要超过 30 秒。
 const TRANSFER_TIMEOUT_MS = 120_000;
 const COMMON_PROXY_PORTS = [7890, 7897, 10809, 7891, 8118, 8888, 2080, 1080, 20808, 10808];
+// 连续失败这么多次后重新探测代理：先启动 pi 后开代理、或代理换了端口，都能自愈。
+const PROXY_REDETECT_AFTER_FAILURES = 3;
+// 409（另一个进程轮询、或残留 webhook）连续这么多次才彻底停下。
+const MAX_CONFLICT_RETRIES = 5;
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -318,6 +322,8 @@ export default function (pi: ExtensionAPI) {
 	let draftSupport: "unknown" | "supported" | "unsupported" = "unknown";
 	let nextDraftId = 0;
 	let proxyUrl: string | undefined;
+	// 最近一次轮询失败原因；成功收到更新才清掉，避免状态条在重试间隙回写成“已连接”。
+	let lastPollError: string | undefined;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
 
 	// Bun 的 fetch 支持非标准的 `proxy` 选项；用类型断言让 TS 通过。
@@ -396,6 +402,11 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (!pollingPromise) {
 			ctx.ui.setStatus("telegram", `${label} ${theme.fg("muted", "disconnected")}`);
+			return;
+		}
+		if (lastPollError) {
+			const text = lastPollError.length > 80 ? `${lastPollError.slice(0, 80)}…` : lastPollError;
+			ctx.ui.setStatus("telegram", `${label} ${theme.fg("error", "error")} ${theme.fg("muted", text)}`);
 			return;
 		}
 		if (!config.allowedUserId) {
@@ -817,6 +828,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 
 	async function stopPolling(): Promise<void> {
 		stopTypingLoop();
+		lastPollError = undefined;
 		const controller = pollingController;
 		const promise = pollingPromise;
 		controller?.abort();
@@ -1070,6 +1082,8 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			}
 		}
 
+		let consecutiveFailures = 0;
+		let conflicts = 0;
 		while (!signal.aborted) {
 			try {
 				const updates = await callTelegram<TelegramUpdate[]>(
@@ -1083,6 +1097,9 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 					// 30 秒 long poll 加余量；没有它，静默的隧道会把轮询永远挂住。
 					{ signal: deadline(2 * REQUEST_TIMEOUT_MS) },
 				);
+				consecutiveFailures = 0;
+				conflicts = 0;
+				lastPollError = undefined;
 				for (const update of updates) {
 					config.lastUpdateId = update.update_id;
 					await writeConfig(config);
@@ -1093,13 +1110,37 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 				if (error instanceof DOMException && error.name === "AbortError") return;
 				const message = error instanceof Error ? error.message : String(error);
 				if (message.startsWith("Conflict") || message.includes("terminated by other getUpdates")) {
-					// 一个 bot token 只允许一个进程轮询（409）；让开比无限重试好。
-					ctx.ui.notify("Telegram: another pi instance is already polling this bot token. Polling stopped here.", "warning");
-					return;
+					// 409 有两个来源：另一个进程在轮询（上次被中途抛弃的 long poll 也算），
+					// 或上一个 webhook 没清干净。两者都可能自行消失，所以先退避重试，
+					// 连续多次拿不到才真的让开。
+					conflicts++;
+					lastPollError = message;
+					if (conflicts >= MAX_CONFLICT_RETRIES) {
+						ctx.ui.notify("Telegram: this bot token is polled by another process. Polling stopped here.", "warning");
+						return;
+					}
+					updateStatus(ctx);
+					await new Promise((resolve) => setTimeout(resolve, 2000 * conflicts));
+					try {
+						await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal: deadline(REQUEST_TIMEOUT_MS) });
+					} catch {
+						// 忽略：下一次 getUpdates 会再报
+					}
+					continue;
 				}
-				updateStatus(ctx, message);
-				await new Promise((resolve) => setTimeout(resolve, 3000));
+				consecutiveFailures++;
+				lastPollError = message;
 				updateStatus(ctx);
+				await new Promise((resolve) => setTimeout(resolve, 3000));
+				// 启动时没开代理、或代理端口/环境变量后来才可用，靠重探自愈；
+				// 否则一次探测失败就要重启 pi 才能恢复（直连黑洞时尤其致命）。
+				if (consecutiveFailures % PROXY_REDETECT_AFTER_FAILURES === 0) {
+					const detected = await detectProxy();
+					if (detected !== proxyUrl) {
+						proxyUrl = detected;
+						ctx.ui.notify(detected ? `Telegram: using proxy ${detected}` : "Telegram: using a direct connection", "info");
+					}
+				}
 			}
 		}
 	}
