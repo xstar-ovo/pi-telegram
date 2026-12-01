@@ -18,7 +18,7 @@ interface TelegramConfig {
 	allowedUserId?: number;
 	lastUpdateId?: number;
 	autoConnect?: boolean;
-	/** Voice/audio transcription; when absent, audio files are only passed through as paths. */
+	/** 语音/音频转写配置；缺省时音频文件只按路径透传。 */
 	asr?: AsrConfig;
 	proxy?: string;
 }
@@ -174,9 +174,9 @@ const PROXY_PROBE_TIMEOUT_MS = 4000;
 const ASR_TIMEOUT_MS = 120_000;
 const DEFAULT_ASR_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_ASR_MODEL = "whisper-large-v3-turbo";
-// Plain API calls. getUpdates passes its own signal (30s long poll), so it is exempt.
+// 普通 API 调用。getUpdates 自带的信号（30 秒 long poll）已足够，故不适用此超时。
 const REQUEST_TIMEOUT_MS = 30_000;
-// File transfer bodies (upload/download); 20MB over a slow link needs more than 30s.
+// 文件传输体（上传/下载）；慢速链路上 20MB 需要超过 30 秒。
 const TRANSFER_TIMEOUT_MS = 120_000;
 const COMMON_PROXY_PORTS = [7890, 7897, 10809, 7891, 8118, 8888, 2080, 1080, 20808, 10808];
 
@@ -320,18 +320,18 @@ export default function (pi: ExtensionAPI) {
 	let proxyUrl: string | undefined;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
 
-	// Bun fetch supports the non-standard `proxy` option; cast keeps TS happy.
-	// Every request gets a hard deadline unless the caller brings its own signal, so a black-holed
-	// request can never park the poll loop.
+	// Bun 的 fetch 支持非标准的 `proxy` 选项；用类型断言让 TS 通过。
+	// 除非调用方自带信号，否则每个请求都有硬性截止时间，
+	// 这样黑洞连接永远不会把轮询循环挂住。
 	async function proxiedFetch(url: string, init?: RequestInit): Promise<Response> {
 		const signal = init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-		// Loopback (a local ASR server) never goes through the proxy: a remote one cannot reach our
-		// 127.0.0.1, and a plain http proxy would read the API key in cleartext on the way.
+		// 回环地址（本地 ASR 服务）永不经过代理：远端代理够不到我们的
+		// 127.0.0.1，而明文 http 代理还会在路上暴露 API key。
 		if (proxyUrl && !isLoopbackUrl(url)) return fetch(url, { ...init, signal, proxy: proxyUrl } as RequestInit);
 		return fetch(url, { ...init, signal });
 	}
 
-	// Any HTTP response (even 4xx) through the proxy proves the tunnel works.
+	// 只要通过代理拿到任意 HTTP 响应（哪怕是 4xx），就说明隧道是通的。
 	async function probeProxy(proxy: string): Promise<string | undefined> {
 		try {
 			await fetch(PROXY_PROBE_URL, { method: "HEAD", proxy, signal: AbortSignal.timeout(PROXY_PROBE_TIMEOUT_MS) } as RequestInit);
@@ -350,31 +350,31 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// Probe common local proxy ports in parallel, first working one wins.
+	// 并行探测本地常见代理端口，先探测成功的胜出。
 	async function findLocalProxy(): Promise<string | undefined> {
 		const found = await Promise.all(COMMON_PROXY_PORTS.map((port) => probeProxy(`http://127.0.0.1:${port}`)));
 		return found.find(Boolean);
 	}
 
 	async function detectProxy(): Promise<string | undefined> {
-		// 1. Manual config wins when it works; a dead one would otherwise fail every request with a
-		//    confusing proxy error, so fall back to local ports and only then keep the user's value.
+		// 1. 手写配置可用时优先使用；不可用的话每个请求都会报含糊的代理错误，
+		//    因此回退到本地端口探测，最后才保留用户填写的值。
 		if (config.proxy) {
 			if (await probeProxy(config.proxy)) return config.proxy;
 			return (await findLocalProxy()) ?? config.proxy;
 		}
-		// 2. Env vars, honoring NO_PROXY (`resolveEnvProxy` covers both rules: https:// ignores
-		//    HTTP_PROXY, and NO_PROXY can exclude api.telegram.org, leaving a direct connection).
+		// 2. 环境变量，并遵守 NO_PROXY（`resolveEnvProxy` 同时处理两条规则：https:// 忽略
+		//    HTTP_PROXY；NO_PROXY 可以把 api.telegram.org 排除，从而走直连）。
 		const envProxy = resolveEnvProxy(new URL(PROXY_PROBE_URL).hostname);
 		if (envProxy) {
-			// Runtime already routes https through it; no explicit override needed.
+			// 运行时已经把 https 请求交给它，无需再显式指定。
 			if (await probeProxy(envProxy)) return undefined;
-			// A dead env proxy also poisons a direct probe, so skip straight to local ports.
+			// 失效的环境代理同样会污染直连探测，所以直接跳到本地端口探测。
 			return findLocalProxy();
 		}
-		// 3. Direct connection works? no proxy needed.
+		// 3. 直连能用就不需要代理。
 		if (await probeDirect()) return undefined;
-		// 4. Nothing in the environment helps; probe local ports.
+		// 4. 环境里没有可用代理，探测本地端口。
 		return findLocalProxy();
 	}
 
@@ -522,7 +522,7 @@ export default function (pi: ExtensionAPI) {
 			try {
 				await callTelegram("sendMessageDraft", { chat_id: chatId, draft_id: state.draftId, text: "" });
 			} catch {
-				// ignore
+				// 忽略
 			}
 		}
 	}
@@ -584,7 +584,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		previewState = undefined;
 		if (state.messageId !== undefined) {
-			// the preview was streamed as plain text; re-render it now that the turn is final
+			// 预览是以纯文本流式发出的；轮次结束后重新渲染一次。
 			await callTelegram("editMessageText", {
 				chat_id: chatId,
 				message_id: state.messageId,
@@ -595,7 +595,7 @@ export default function (pi: ExtensionAPI) {
 		return state.messageId !== undefined;
 	}
 
-	// Over many messages a long reply is unreadable; send it as one .md document instead.
+	// 长回复分成很多条消息很难读，改为作为单个 .md 文档发送。
 	async function sendTextFile(chatId: number, text: string): Promise<void> {
 		const filePath = join(TEMP_DIR, `pi-reply-${Date.now()}.md`);
 		await mkdir(TEMP_DIR, { recursive: true });
@@ -609,13 +609,13 @@ export default function (pi: ExtensionAPI) {
 				basename(filePath),
 			);
 		} finally {
-			// Telegram has the bytes once the upload resolves.
+			// 上传结果返回即说明 Telegram 已经拿到这些字节。
 			await rm(filePath, { force: true });
 		}
 	}
 
-	// Markdown would otherwise arrive as literal "**bold**" in Telegram. Escape/format it,
-	// and fall back to plain text if Telegram rejects the HTML (e.g. unclosed tag after chunking).
+	// 否则 Markdown 会在 Telegram 里显示成字面的 "**bold**"。这里做转义与格式化，
+	// 若 Telegram 拒收 HTML（例如分块后标签未闭合）则退回纯文本。
 	async function sendFormatted(chatId: number, text: string): Promise<TelegramSentMessage> {
 		try {
 			return await callTelegram<TelegramSentMessage>("sendMessage", {
@@ -634,7 +634,7 @@ export default function (pi: ExtensionAPI) {
 				await sendTextFile(chatId, text);
 				return undefined;
 			} catch {
-				// Delivering the text in chunks beats losing it.
+				// 分块发送总比把文本丢掉好。
 			}
 		}
 		const chunks = chunkParagraphs(text);
@@ -768,12 +768,12 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			const saved: DownloadedTelegramFile = { path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType };
 			if (config.asr && isAudioFile(saved)) {
 				try {
-					// ASR must never stall polling: stop on session shutdown, or after ASR_TIMEOUT_MS.
+					// 转写不能拖住轮询：会话关闭或超过 ASR_TIMEOUT_MS 就中止。
 					const deadline = AbortSignal.timeout(ASR_TIMEOUT_MS);
 					const signal = pollingController ? AbortSignal.any([pollingController.signal, deadline]) : deadline;
 					saved.transcript = await transcribeAudio(path, saved.fileName, config.asr, proxiedFetch, signal);
 				} catch (error) {
-					// Best-effort: the turn still goes through with the file path, but say why.
+					// 尽力而为：本轮仍按文件路径继续，但要说明失败原因。
 					const reason = error instanceof Error ? error.message : String(error);
 					ctx.ui.notify(
 						`Telegram ASR failed for ${saved.fileName}: ${reason}. Sending the file path instead of a transcript.`,
@@ -822,7 +822,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 		controller?.abort();
 		if (pollingController === controller) pollingController = undefined;
 		await promise?.catch(() => undefined);
-		// A loop may have claimed the slot while we were waiting; do not clobber it.
+		// 等待期间可能已有新的轮询占用了这个位置，不要把它清掉。
 		if (pollingPromise === promise) pollingPromise = undefined;
 	}
 
@@ -1047,14 +1047,14 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 
 	async function pollLoop(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
 		if (!config.botToken) return;
-		// The disconnect signal fires on shutdown, never on a stalled network. Passing it alone would
-		// mean no deadline at all, so each request below also carries one of its own.
+		// 断连信号只在关闭时触发，网络卡死时永远不触发；只传它等于没有截止时间，
+		// 因此下面每个请求各自再带一个截止时间。
 		const deadline = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
 		try {
 			await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal: deadline(REQUEST_TIMEOUT_MS) });
 		} catch {
-			// ignore
+			// 忽略
 		}
 
 		if (config.lastUpdateId === undefined) {
@@ -1066,7 +1066,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 					await writeConfig(config);
 				}
 			} catch {
-				// ignore
+				// 忽略
 			}
 		}
 
@@ -1080,7 +1080,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 						timeout: 30,
 						allowed_updates: ["message", "edited_message"],
 					},
-					// 30s long poll plus slack; without this a silent tunnel parks the loop forever.
+					// 30 秒 long poll 加余量；没有它，静默的隧道会把轮询永远挂住。
 					{ signal: deadline(2 * REQUEST_TIMEOUT_MS) },
 				);
 				for (const update of updates) {
@@ -1093,7 +1093,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 				if (error instanceof DOMException && error.name === "AbortError") return;
 				const message = error instanceof Error ? error.message : String(error);
 				if (message.startsWith("Conflict") || message.includes("terminated by other getUpdates")) {
-					// Only one process may poll a bot token (409); stepping aside beats retrying forever.
+					// 一个 bot token 只允许一个进程轮询（409）；让开比无限重试好。
 					ctx.ui.notify("Telegram: another pi instance is already polling this bot token. Polling stopped here.", "warning");
 					return;
 				}
@@ -1105,21 +1105,21 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 	}
 
 	async function startPolling(ctx: ExtensionContext): Promise<void> {
-		// Claim the slot synchronously, before any await: detectProxy() takes seconds, and two calls
-		// overlapping there would both start a pollLoop (409 for one) and then clobber each other's
-		// teardown, leaving a running loop nobody can abort.
+		// 在任何 await 之前同步占位：detectProxy() 要花几秒，两个调用
+		// 在这里重叠会各自起一个 pollLoop（其中一个收到 409），随后互相清掉对方的
+		// 清理逻辑，留下一个谁都停不掉的循环。
 		if (!config.botToken || pollingController) return;
 		const controller = new AbortController();
 		pollingController = controller;
 		pollingPromise = (async () => {
 			const detectedProxy = await detectProxy();
-			// `/telegram-disconnect` may have run while probing; do not revive polling.
+			// 探测期间可能执行过 `/telegram-disconnect`；不要把轮询重新拉起来。
 			if (controller.signal.aborted) return;
 			proxyUrl = detectedProxy;
 			if (proxyUrl) ctx.ui.notify(`Telegram: using proxy ${proxyUrl}`, "info");
 			await pollLoop(ctx, controller.signal);
 		})().finally(() => {
-			// Only the owner tears down; a newer loop keeps its own refs.
+			// 只由属主清理；更新的循环会保留自己的引用。
 			if (pollingController !== controller) return;
 			pollingController = undefined;
 			pollingPromise = undefined;
@@ -1239,7 +1239,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 		config = await readConfig();
 		await mkdir(TEMP_DIR, { recursive: true });
 		updateStatus(ctx);
-		// Headless sessions have no UI, and `/telegram-disconnect` opts out until reconnected.
+		// 无界面会话没有 UI，且执行过 `/telegram-disconnect` 后要重新连接才恢复。
 		if (ctx.hasUI && config.botToken && config.autoConnect !== false) {
 			await startPolling(ctx);
 		}

@@ -1,6 +1,6 @@
-// Minimal Markdown -> Telegram HTML.
-// Escape first, then insert tags, so tags are never double-escaped.
-// Anything Telegram rejects makes the caller fall back to plain text.
+// 极简 Markdown -> Telegram HTML。
+// 先转义再插入标签，因此标签不会被二次转义。
+// 只要 Telegram 拒收，调用方就退回纯文本。
 
 const escapeHtml = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -11,13 +11,13 @@ function inline(segment: string): string {
 	out = out.replace(/\*\*([^\n]+?)\*\*/g, "<b>$1</b>");
 	out = out.replace(/~~([^\n]+?)~~/g, "<s>$1</s>");
 	out = out.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2">$1</a>');
-	// italic last, so it cannot eat the markers of bold
+	// 斜体放最后，避免吃掉加粗的标记
 	out = out.replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<i>$2</i>");
 	return out;
 }
 
-// Telegram's HTML mode has no <table>, so a table becomes one aligned <pre> block.
-// CJK glyphs are two columns wide in monospace, hence cellWidth.
+// Telegram 的 HTML 模式没有 <table>，所以表格转成一个对齐的 <pre> 块。
+// 等宽字体里中日韩字符占两列，因此有 cellWidth。
 const WIDE_CHAR = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6\u3000-\u303E]/;
 const cellWidth = (text: string): number => Array.from(text).reduce((n, ch) => n + (WIDE_CHAR.test(ch) ? 2 : 1), 0);
 const isSeparator = (line: string): boolean => /^\s*\|?(\s*:?-+:?\s*\|)*\s*:?-+:?\s*\|?\s*$/.test(line) && line.includes("-");
@@ -36,7 +36,7 @@ function renderTable(header: string[], rows: string[][]): string {
 	const format = (row: string[]): string =>
 		row.map((cell, i) => cell + " ".repeat(Math.max(0, (widths[i] ?? 0) - cellWidth(cell)))).join("  ").trimEnd();
 	const ruler = widths.map((w) => "-".repeat(w)).join("  ");
-	// shortcut: wide tables wrap on a phone screen, switch to sendRichMessage if that matters
+	// shortcut: 宽表格在手机上会换行，介意的话改用 sendRichMessage
 	return `<pre>${escapeHtml([format(grid[0] ?? []), ruler, ...grid.slice(1).map(format)].join("\n"))}</pre>`;
 }
 
@@ -78,7 +78,7 @@ export function mdToHtml(markdown: string): string {
 	for (let i = 0; i < blocks.length; i++) {
 		const block = blocks[i] ?? "";
 		if (i % 2 === 1) {
-			// odd segment = fenced code; drop the language line, keep the body
+			// 奇数段 = 围栏代码块；丢掉语言行，保留正文
 			const body = block.replace(/^[^\n]*\n/, "").replace(/\n$/, "");
 			out += `<pre><code>${escapeHtml(body)}</code></pre>`;
 		} else {

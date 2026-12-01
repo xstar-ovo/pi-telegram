@@ -1,17 +1,17 @@
-// Proxy resolution for HTTPS targets (pure; no fetch, no config).
+// HTTPS 目标的代理解析（纯函数；不涉及 fetch 与配置）。
 //
-// Bun applies HTTP_PROXY to http:// targets only: https:// requests use HTTPS_PROXY / ALL_PROXY.
-// NO_PROXY can opt a host out of both, which leaves the request going direct.
+// Bun 只把 HTTP_PROXY 应用于 http:// 目标：https:// 请求走 HTTPS_PROXY / ALL_PROXY。
+// NO_PROXY 可以让某个主机同时绕开这两者，此时请求直连。
 
 const HTTPS_PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] as const;
 
-// curl accepts a bare "127.0.0.1:7890"; Bun's proxy option wants a scheme.
+// curl 接受裸的 "127.0.0.1:7890"；Bun 的 proxy 选项要求带协议。
 export function normalizeProxyUrl(value: string): string {
 	const trimmed = value.trim();
 	return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
 }
 
-// NO_PROXY entries: "*", "host", ".suffix", "host:port" — comma or space separated.
+// NO_PROXY 条目："*"、"host"、".suffix"、"host:port"，用逗号或空格分隔。
 export function matchesNoProxy(host: string, entry: string): boolean {
 	const pattern = entry.toLowerCase().replace(/:\d+$/, "");
 	if (!pattern) return false;
@@ -30,7 +30,7 @@ export function hostBypassesProxy(host: string, env: Record<string, string | und
 		.some((entry) => matchesNoProxy(target, entry));
 }
 
-/** Proxy the runtime will use for an https request to `host`, or undefined when it goes direct. */
+/** 运行时对 `host` 的 https 请求会使用的代理；直连时返回 undefined。 */
 export function resolveEnvProxy(host: string, env: Record<string, string | undefined> = process.env): string | undefined {
 	if (hostBypassesProxy(host, env)) return undefined;
 	for (const key of HTTPS_PROXY_KEYS) {
@@ -40,8 +40,8 @@ export function resolveEnvProxy(host: string, env: Record<string, string | undef
 	return undefined;
 }
 
-// A loopback target must never be tunnelled: a proxy on another machine cannot reach our 127.0.0.1,
-// and a plain http proxy would see the API key in cleartext on the way.
+// 回环目标绝不能走隧道：别处的代理够不到我们的 127.0.0.1，
+// 而明文 http 代理还会在路上暴露 API key。
 export function isLoopbackUrl(url: string): boolean {
 	try {
 		const { hostname } = new URL(url);

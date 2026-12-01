@@ -13,7 +13,7 @@ test("HTTPS_PROXY / ALL_PROXY are honored and normalized", () => {
 	expect(resolveEnvProxy(HOST, env({ HTTPS_PROXY: "127.0.0.1:7890" }))).toBe("http://127.0.0.1:7890");
 	expect(resolveEnvProxy(HOST, env({ https_proxy: "http://p:1" }))).toBe("http://p:1");
 	expect(resolveEnvProxy(HOST, env({ ALL_PROXY: "socks5://127.0.0.1:1080" }))).toBe("socks5://127.0.0.1:1080");
-	// HTTPS_PROXY wins over ALL_PROXY
+	// HTTPS_PROXY 优先于 ALL_PROXY
 	expect(resolveEnvProxy(HOST, env({ HTTPS_PROXY: "a:1", ALL_PROXY: "b:2" }))).toBe("http://a:1");
 });
 
@@ -24,9 +24,9 @@ test("NO_PROXY opts the host out", () => {
 	expect(resolveEnvProxy(HOST, env({ ...proxy, NO_PROXY: ".telegram.org" }))).toBeUndefined();
 	expect(resolveEnvProxy(HOST, env({ ...proxy, NO_PROXY: "telegram.org" }))).toBeUndefined();
 	expect(resolveEnvProxy(HOST, env({ ...proxy, no_proxy: "localhost, api.telegram.org" }))).toBeUndefined();
-	// unrelated entries leave the proxy in place
+	// 不相关的条目不会影响代理
 	expect(resolveEnvProxy(HOST, env({ ...proxy, NO_PROXY: "localhost,127.0.0.1" }))).toBe("http://127.0.0.1:7890");
-	// suffix must match on a label boundary
+	// 后缀必须在标签边界上匹配
 	expect(resolveEnvProxy(HOST, env({ ...proxy, NO_PROXY: "elegram.org" }))).toBe("http://127.0.0.1:7890");
 });
 

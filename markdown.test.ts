@@ -23,7 +23,7 @@ test("links keep the url escaped", () => {
 
 test("plain text is escaped, no tags invented", () => {
 	expect(mdToHtml("a & b > c")).toBe("a &amp; b &gt; c");
-	// underscores in identifiers and arithmetic asterisks must stay literal
+	// 标识符里的下划线与算术用星号必须保持字面
 	expect(mdToHtml("snake_case_name and 2*3*4")).toBe("snake_case_name and 2*3*4");
 });
 

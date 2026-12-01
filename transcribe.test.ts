@@ -33,7 +33,7 @@ test("posts multipart to the endpoint and reads text", async () => {
 
 test("a hung ASR server is cut off by the abort signal", async () => {
 	const path = await sampleFile();
-	// Never answers: the old code had no signal and blocked the poll loop forever.
+	// 永不响应：旧代码没有信号，会把轮询循环永久挂住。
 	const server = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
 	try {
 		const started = Date.now();
