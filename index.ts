@@ -1380,11 +1380,34 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 
 		await sendQueuedAttachments(turn);
 
-		if (queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
-			const nextTurn = queuedTelegramTurns[0];
-			startTypingLoop(ctx, nextTurn.chatId);
-			updateStatus(ctx);
-			pi.sendUserMessage(nextTurn.content);
+		if (queuedTelegramTurns.length > 0) {
+			dispatchQueuedTurn(ctx);
 		}
 	});
+
+	// 队列只在 agent_end 里派发；pi 尚未空闲或 sendUserMessage 抛错时，这一轮会永远
+	// 卡在队首（轮询看着正常、bot 却不回话），因此失败后退避重试几次。
+	function dispatchQueuedTurn(ctx: ExtensionContext, attempt = 0): void {
+		if (preserveQueuedTurnsAsHistory) return;
+		const nextTurn = queuedTelegramTurns[0];
+		if (!nextTurn) return;
+		// 首次直接发（与 agent_end 同步执行，此时 isIdle 可能还没翻转）；
+		// 重试时才等空闲，避免把消息发进正在跑的轮次。
+		if (attempt > 0 && !ctx.isIdle()) {
+			if (attempt < 20) setTimeout(() => dispatchQueuedTurn(ctx, attempt + 1), 500);
+			return;
+		}
+		startTypingLoop(ctx, nextTurn.chatId);
+		updateStatus(ctx);
+		try {
+			pi.sendUserMessage(nextTurn.content);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			if (attempt >= 20) {
+				ctx.ui.notify(`Telegram: could not hand the queued message to pi: ${reason}`, "error");
+				return;
+			}
+			setTimeout(() => dispatchQueuedTurn(ctx, attempt + 1), 500);
+		}
+	}
 }
