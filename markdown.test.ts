@@ -95,3 +95,19 @@ test("escaped pipes and pipes inside code stay in one cell", () => {
 	expect(mdToHtml("| a | b |\n|---|---|\n| x \\| y | z |")).toBe("<pre>a      b\n-----  -\nx | y  z</pre>");
 	expect(mdToHtml("| a | b |\n|---|---|\n| `x|y` | z |")).toBe("<pre>a      b\n-----  -\n`x|y`  z</pre>");
 });
+
+// 模型偶尔不听话，还是画 ┌─┬─┐ 字符表；包进 <pre> 至少保住等宽对齐。
+test("box-drawing table is wrapped in pre, escape still applies", () => {
+	expect(mdToHtml("┌────┬───┐\n│ 文件 │ 行 │\n├────┼───┤\n│ a&b │ 1 │\n└────┴───┘")).toBe(
+		"<pre>┌────┬───┐\n│ 文件 │ 行 │\n├────┼───┤\n│ a&amp;b │ 1 │\n└────┴───┘</pre>",
+	);
+});
+
+test("box table between text keeps surrounding prose", () => {
+	expect(mdToHtml("before\n┌─┬─┐\n│a│b│\n└─┴─┘\nafter")).toBe("before\n<pre>┌─┬─┐\n│a│b│\n└─┴─┘</pre>\nafter");
+});
+
+test("a single box line is a decoration, stays literal", () => {
+	expect(mdToHtml("─── 分隔 ───")).toBe("─── 分隔 ───");
+	expect(mdToHtml("│ just one")).toBe("│ just one");
+});

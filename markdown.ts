@@ -56,6 +56,10 @@ const isSeparator = (line: string): boolean =>
 // 只认以 | 开头的行：正文里“带 | 的一句 + 紧跟的 ---”不再被误判成表格。
 const looksLikeRow = (line: string): boolean => line.trim().startsWith("|");
 
+// 字符画表格（┌─┬─┐，模型偶尔不听话还是会画）：主路径把它当普通文本渲染，
+// 手机比例字体下必然错位。兜底路径把连续的制表线包进 <pre>，至少保住等宽对齐。
+const BOX_LINE = /^[│┌├└╔╠╚]/;
+
 // 单元格里的 \| 和行内代码里的 | 都不算分隔符。
 const splitRow = (line: string): string[] => {
 	const codes: string[] = [];
@@ -114,6 +118,21 @@ function renderPlain(segment: string): string {
 				k++;
 			}
 			push(renderTable(header, rows));
+			j = k - 1;
+		} else if (BOX_LINE.test(line.trim())) {
+			flush();
+			// 连续制表线才算字符画表格；孤零零一条可能是装饰线，保持字面。
+			const block: string[] = [];
+			let k = j;
+			while (k < lines.length && BOX_LINE.test((lines[k] ?? "").trim())) {
+				block.push(lines[k] ?? "");
+				k++;
+			}
+			if (block.length >= 2) {
+				push(`<pre>${escapeHtml(block.join("\n"))}</pre>`);
+			} else {
+				plain.push(...block);
+			}
 			j = k - 1;
 		} else {
 			plain.push(line);
