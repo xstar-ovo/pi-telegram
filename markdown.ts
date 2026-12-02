@@ -142,6 +142,62 @@ function renderPlain(segment: string): string {
 	return out;
 }
 
+// ── Telegram rich markdown 的表格规范化 ──
+// 实测它的解析器很挑（测试 A2 系列）：表格前必须有空行隔开、必须有 |---| 分隔行，
+// 否则整张表按竖线原文渲染（A2a/A2b 失败，A2c/A2d 成功）。模型少打一个空行或
+// 分隔行，用户就会看到 | 文字 | 文字 |。发送前把这两处补齐，围栏代码块不动。
+
+function fixTables(text: string): string {
+	const lines = text.split("\n");
+	const out: string[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const line = lines[i] ?? "";
+		const next = lines[i + 1] ?? "";
+		// 整块吸收连续的管道行（列数不齐也保留，渲染端自己会兜底）；
+		// 第二行不是分隔行就在表头后面补一行，与上下文隔不开就在表前补空行。
+		if (looksLikeRow(line) && looksLikeRow(next)) {
+			const block = [line];
+			let j = i + 1;
+			if (isSeparator(next)) {
+				block.push(next);
+				j++;
+			} else {
+				block.push("| " + Array.from({ length: splitRow(line).length }, () => "---").join(" | ") + " |");
+			}
+			while (j < lines.length && looksLikeRow(lines[j] ?? "")) {
+				block.push(lines[j] ?? "");
+				j++;
+			}
+			if (out.length > 0 && (out[out.length - 1] ?? "").trim() !== "") out.push("");
+			out.push(...block);
+			i = j;
+			continue;
+		}
+		out.push(line);
+		i++;
+	}
+	return out.join("\n");
+}
+
+export function normalizeTables(markdown: string): string {
+	let out = "";
+	let rest = markdown;
+	const open = /^(`{3,})[^\n]*\n?/m;
+	for (;;) {
+		const match = open.exec(rest);
+		if (!match) return out + fixTables(rest);
+		out += fixTables(rest.slice(0, match.index));
+		const bodyStart = match.index + match[0].length;
+		const after = rest.slice(bodyStart);
+		const close = new RegExp("^`{" + (match[1] ?? "").length + ",}[ \\t]*$", "m").exec(after);
+		// 未闭合的围栏：围栏行和正文原样保留，不再向后找表格。
+		if (!close) return out + rest.slice(match.index);
+		out += rest.slice(match.index, bodyStart + close.index + close[0].length);
+		rest = after.slice(close.index + close[0].length);
+	}
+}
+
 export function mdToHtml(markdown: string): string {
 	// 围栏长度可变（```` 用来包住含 ``` 的内容），只有行首的 ``` 才算围栏；
 	// 丢掉的只有围栏那一行（含语言标记），正文原样保留。

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mdToHtml } from "./markdown.ts";
+import { mdToHtml, normalizeTables } from "./markdown.ts";
 
 test("bold, italic, strike, inline code", () => {
 	expect(mdToHtml("**a**")).toBe("<b>a</b>");
@@ -110,4 +110,27 @@ test("box table between text keeps surrounding prose", () => {
 test("a single box line is a decoration, stays literal", () => {
 	expect(mdToHtml("─── 分隔 ───")).toBe("─── 分隔 ───");
 	expect(mdToHtml("│ just one")).toBe("│ just one");
+});
+
+// 实测（A2 系列）：Telegram rich 解析器要求表格前有空行且有分隔行，缺一样就整表竖线原文。
+test("normalizeTables inserts a missing separator row", () => {
+	expect(normalizeTables("| a | b |\n| 1 | 2 |")).toBe("| a | b |\n| --- | --- |\n| 1 | 2 |");
+	expect(normalizeTables("| a | b |\n| 1 | 2 |\n| 3 | 4 |")).toBe("| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |");
+});
+
+test("normalizeTables separates a table glued to the previous paragraph", () => {
+	expect(normalizeTables("职责：\n| a | b |\n| --- | --- |\n| 1 | 2 |")).toBe("职责：\n\n| a | b |\n| --- | --- |\n| 1 | 2 |");
+});
+
+test("normalizeTables leaves valid tables, fences and prose pipes untouched", () => {
+	const good = "前言\n\n| a | b |\n| --- | --- |\n| 1 | 2 |";
+	expect(normalizeTables(good)).toBe(good);
+	expect(normalizeTables("```\n| a | b |\n| 1 | 2 |\n```")).toBe("```\n| a | b |\n| 1 | 2 |\n```");
+	expect(normalizeTables("a | b")).toBe("a | b");
+	// 列数不齐的表整块保留，不做二次猜测
+	expect(normalizeTables("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |")).toBe("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |");
+});
+
+test("mdToHtml over a normalized table renders the aligned pre", () => {
+	expect(mdToHtml(normalizeTables("| a | b |\n| 1 | 2 |"))).toBe("<pre>a  b\n-  -\n1  2</pre>");
 });

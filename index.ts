@@ -8,7 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { Type } from "@sinclair/typebox";
 
 import { REQUEST_TIMEOUT_MS, TRANSFER_TIMEOUT_MS, TelegramApiError, TelegramClient, classifyError, type TelegramCallOptions } from "./client.ts";
-import { mdToHtml } from "./markdown.ts";
+import { mdToHtml, normalizeTables } from "./markdown.ts";
 import { parseProxyList, resolveProxyFor, withLoopbackNoProxy } from "./proxy.ts";
 import { transcribeAudio, type AsrConfig } from "./transcribe.ts";
 
@@ -565,8 +565,9 @@ export default function (pi: ExtensionAPI) {
 					() => false,
 				);
 			// rich 不行就退回 HTML：否则这条消息永远停在纯文本的 `**bold**` 上。
-			if (!(await edit({ rich_message: { markdown: finalText } }))) {
-				const html = mdToHtml(finalText);
+			// 发送前先补齐表格（Telegram 解析器要求表格前有空行且有分隔行）。
+			if (!(await edit({ rich_message: { markdown: normalizeTables(finalText) } }))) {
+				const html = mdToHtml(normalizeTables(finalText));
 				if (html.length <= MAX_MESSAGE_LENGTH) await edit({ text: html, parse_mode: "HTML" });
 			}
 		}
@@ -593,17 +594,18 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	// Rich Message 原生渲染标题、列表、表格和代码块；失败退回 HTML，再失败退回纯文本。
+	// 两级都先过 normalizeTables：解析器对表格挑刺（前空行 + 分隔行），模型少打就补上。
 	async function sendFormatted(chatId: number, text: string): Promise<TelegramSentMessage> {
 		try {
 			return await callTelegram<TelegramSentMessage>("sendRichMessage", {
 				chat_id: chatId,
-				rich_message: { markdown: text },
+				rich_message: { markdown: normalizeTables(text) },
 			});
 		} catch {
 			// 服务端不支持时退回 HTML。
 		}
 		// 转义和标签会让文本变长（`<` 一个变四个），超过 4096 的 HTML 必然 400，直接交给上层分块。
-		const html = mdToHtml(text);
+		const html = mdToHtml(normalizeTables(text));
 		if (html.length <= MAX_MESSAGE_LENGTH) {
 			try {
 				return await callTelegram<TelegramSentMessage>("sendMessage", {
