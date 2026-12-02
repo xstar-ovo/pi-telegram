@@ -7,8 +7,9 @@ import type { AgentMessage } from "@mariozechner/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 
+import { REQUEST_TIMEOUT_MS, TRANSFER_TIMEOUT_MS, TelegramApiError, TelegramClient, classifyError, type TelegramCallOptions } from "./client.ts";
 import { mdToHtml } from "./markdown.ts";
-import { normalizeProxyUrl, resolveProxyFor, withLoopbackNoProxy } from "./proxy.ts";
+import { parseProxyList, resolveProxyFor, withLoopbackNoProxy } from "./proxy.ts";
 import { transcribeAudio, type AsrConfig } from "./transcribe.ts";
 
 interface TelegramConfig {
@@ -20,14 +21,8 @@ interface TelegramConfig {
 	autoConnect?: boolean;
 	/** 语音/音频转写配置；缺省时音频文件只按路径透传。 */
 	asr?: AsrConfig;
+	/** 代理候选：逗号/空格分隔多个地址即可组成故障切换梯子；缺省时回退环境变量、再回退直连。 */
 	proxy?: string;
-}
-
-interface TelegramApiResponse<T> {
-	ok: boolean;
-	result?: T;
-	description?: string;
-	error_code?: number;
 }
 
 interface TelegramUser {
@@ -175,12 +170,11 @@ const PROXY_CHECK_TIMEOUT_MS = 8000;
 const ASR_TIMEOUT_MS = 120_000;
 const DEFAULT_ASR_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_ASR_MODEL = "whisper-large-v3-turbo";
-// 普通 API 调用。getUpdates 自带的信号（30 秒 long poll）已足够，故不适用此超时。
-const REQUEST_TIMEOUT_MS = 30_000;
-// 文件传输体（上传/下载）；慢速链路上 20MB 需要超过 30 秒。
-const TRANSFER_TIMEOUT_MS = 120_000;
 // 409（另一个进程轮询、或残留 webhook）连续这么多次才彻底停下。
 const MAX_CONFLICT_RETRIES = 5;
+// 轮询持续失败时的退避：3s → 6s → 12s → 24s → 封顶 30s（带抖动，见 pollBackoffMs）。
+const POLL_RETRY_BASE_MS = 3_000;
+const POLL_RETRY_MAX_MS = 30_000;
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -192,6 +186,13 @@ Telegram bridge extension is active.
 
 function isTelegramPrompt(prompt: string): boolean {
 	return prompt.trimStart().startsWith(TELEGRAM_PREFIX);
+}
+
+// 轮询持续失败时的退避：指数增长加 ±20% 抖动，封顶 30 秒。
+// 不再用固定 3 秒敲打已死的路由（把无谓的重试流量压到最低）。
+function pollBackoffMs(failures: number): number {
+	const raw = Math.min(POLL_RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), POLL_RETRY_MAX_MS);
+	return Math.round(raw * (0.8 + Math.random() * 0.4));
 }
 
 function sanitizeFileName(name: string): string {
@@ -331,21 +332,31 @@ export default function (pi: ExtensionAPI) {
 	let lastPollError: string | undefined;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
 
-	// 代理只认显式配置（`proxy` 字段）或环境变量：不探测、不扫端口、失败后也不换代理（见 proxy.ts）。
-	// 猜出来的代理会让“为什么走这个地址”变得不可解释；状态条因此标明来源。
-	function proxyDescription(): string {
-		const configured = config.proxy?.trim();
-		const proxy = resolveProxyFor(PROXY_CHECK_URL, configured);
-		if (!proxy) return configured ? "none (NO_PROXY)" : "none";
-		return configured ? `${proxy} (config)` : `${proxy} (env)`;
-	}
+	// 连接层：路由梯子（config → env → direct）、专属 keep-alive 连接池、错误分类、
+	// 重试退避、429 尊重、失败驱动的路由切换。切换只由连续失败触发（没有周期探测），
+	// 每次切换记录原因——换路有据可查，而不是黑盒。
+	const client = new TelegramClient({
+		baseUrl: PROXY_CHECK_URL,
+		getToken: () => config.botToken,
+		getProxy: () => config.proxy,
+	});
+	let lastUiCtx: ExtensionContext | undefined;
+	client.onSwitch((sw) => {
+		const from = sw.from.url ?? "direct";
+		const to = sw.to.url ?? "direct";
+		if (!lastUiCtx) return;
+		lastUiCtx.ui.notify(`Telegram route switched: ${from} → ${to} (${sw.reason})`, "warning");
+		updateStatus(lastUiCtx);
+	});
 
+	// 仅用于 ASR 等非 Telegram 目标的直连式 fetch（连接池、重试与故障切换由 client 负责）。
+	// 代理候选只来自显式配置或环境变量：不探测、不扫端口。
 	// Bun 的 fetch 支持非标准的 `proxy` 选项；用类型断言让 TS 通过。
-	// 除非调用方自带信号，否则每个请求都有硬性截止时间，
-	// 这样黑洞连接永远不会把轮询循环挂住。
+	// 除非调用方自带信号，否则每个请求都有硬性截止时间，黑洞连接不会把调用挂死。
 	async function proxiedFetch(url: string, init?: RequestInit): Promise<Response> {
 		const signal = init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-		const proxy = resolveProxyFor(url, config.proxy);
+		// config.proxy 现在可能是逗号分隔的候选列表，这里取第一项作单选。
+		const proxy = resolveProxyFor(url, parseProxyList(config.proxy)[0]);
 		if (proxy) return fetch(url, { ...init, signal, proxy } as RequestInit);
 		return fetch(url, { ...init, signal });
 	}
@@ -366,6 +377,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function updateStatus(ctx: ExtensionContext, error?: string): void {
+		lastUiCtx = ctx;
 		const theme = ctx.ui.theme;
 		const label = theme.fg("accent", "telegram");
 		if (error) {
@@ -397,23 +409,14 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setStatus("telegram", `${label} ${theme.fg("success", "connected")}`);
 	}
 
+	// 以下三个函数是连接层（client.ts）的轻封装：错误分类、重试退避、429 处理、
+	// 路由切换都发生在 client 内部，调用方只管成功/失败。
 	async function callTelegram<TResponse>(
 		method: string,
 		body: Record<string, unknown>,
-		options?: { signal?: AbortSignal },
+		options?: TelegramCallOptions,
 	): Promise<TResponse> {
-		if (!config.botToken) throw new Error("Telegram bot token is not configured");
-		const response = await proxiedFetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(body),
-			signal: options?.signal,
-		});
-			const data = (await response.json()) as TelegramApiResponse<TResponse>;
-		if (!data.ok || data.result === undefined) {
-			throw new Error(data.description || `Telegram API ${method} failed`);
-		}
-		return data.result;
+		return client.call<TResponse>(method, body, options);
 	}
 
 	async function callTelegramMultipart<TResponse>(
@@ -422,25 +425,9 @@ export default function (pi: ExtensionAPI) {
 		fileField: string,
 		filePath: string,
 		fileName: string,
-		options?: { signal?: AbortSignal },
+		options?: TelegramCallOptions,
 	): Promise<TResponse> {
-		if (!config.botToken) throw new Error("Telegram bot token is not configured");
-		const form = new FormData();
-		for (const [key, value] of Object.entries(fields)) {
-			form.set(key, value);
-		}
-		const buffer = await readFile(filePath);
-		form.set(fileField, new Blob([buffer]), fileName);
-		const response = await proxiedFetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
-			method: "POST",
-			body: form,
-			signal: options?.signal ?? AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
-		});
-		const data = (await response.json()) as TelegramApiResponse<TResponse>;
-		if (!data.ok || data.result === undefined) {
-			throw new Error(data.description || `Telegram API ${method} failed`);
-		}
-		return data.result;
+		return client.callMultipart<TResponse>(method, fields, fileField, filePath, fileName, options);
 	}
 
 	async function downloadTelegramFile(fileId: string, suggestedName: string): Promise<string> {
@@ -448,9 +435,7 @@ export default function (pi: ExtensionAPI) {
 		const file = await callTelegram<TelegramGetFileResult>("getFile", { file_id: fileId });
 		await mkdir(TEMP_DIR, { recursive: true });
 		const targetPath = join(TEMP_DIR, `${Date.now()}-${sanitizeFileName(suggestedName)}`);
-		const response = await proxiedFetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`, {
-			signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
-		});
+		const response = await client.fetchBinary(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`);
 		if (!response.ok) throw new Error(`Failed to download Telegram file: ${response.status}`);
 		const arrayBuffer = await response.arrayBuffer();
 		await writeFile(targetPath, Buffer.from(arrayBuffer));
@@ -807,15 +792,17 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			if (!token) return;
 
 			const nextConfig: TelegramConfig = { ...config, botToken: token.trim(), autoConnect: true };
-			const response = await proxiedFetch(`https://api.telegram.org/bot${nextConfig.botToken}/getMe`);
-			const data = (await response.json()) as TelegramApiResponse<TelegramUser>;
-			if (!data.ok || !data.result) {
-				ctx.ui.notify(data.description || "Invalid Telegram bot token", "error");
+			try {
+				// 保存前先验证 token：走连接层（同样的路由梯子与重试），不用裸 fetch。
+				const me = await client.call<TelegramUser>("getMe", undefined, { token: nextConfig.botToken, maxNetworkRetries: 2 });
+				nextConfig.botId = me.id;
+				nextConfig.botUsername = me.username;
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`Invalid Telegram bot token: ${reason}`, "error");
 				return;
 			}
 
-			nextConfig.botId = data.result.id;
-			nextConfig.botUsername = data.result.username;
 			config = nextConfig;
 			await writeConfig(config);
 			ctx.ui.notify(`Telegram bot connected: @${config.botUsername ?? "unknown"}`, "info");
@@ -837,6 +824,8 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 		await promise?.catch(() => undefined);
 		// 等待期间可能已有新的轮询占用了这个位置，不要把它清掉。
 		if (pollingPromise === promise) pollingPromise = undefined;
+		// 关掉连接层的 keep-alive 池：断开期间不留半开的隧道与空闲 socket。
+		client.close();
 	}
 
 	function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[]): string {
@@ -1060,19 +1049,20 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 
 	async function pollLoop(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
 		if (!config.botToken) return;
-		// 断连信号只在关闭时触发，网络卡死时永远不触发；只传它等于没有截止时间，
-		// 因此下面每个请求各自再带一个截止时间。
-		const deadline = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
 
 		try {
-			await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal: deadline(REQUEST_TIMEOUT_MS) });
+			await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal, timeoutMs: REQUEST_TIMEOUT_MS, maxNetworkRetries: 1 });
 		} catch {
 			// 忽略
 		}
 
 		if (config.lastUpdateId === undefined) {
 			try {
-				const updates = await callTelegram<TelegramUpdate[]>("getUpdates", { offset: -1, limit: 1, timeout: 0 }, { signal: deadline(REQUEST_TIMEOUT_MS) });
+				const updates = await callTelegram<TelegramUpdate[]>(
+					"getUpdates",
+					{ offset: -1, limit: 1, timeout: 0 },
+					{ signal, timeoutMs: REQUEST_TIMEOUT_MS, maxNetworkRetries: 1 },
+				);
 				const last = updates.at(-1);
 				if (last) {
 					config.lastUpdateId = last.update_id;
@@ -1084,6 +1074,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 		}
 
 		let conflicts = 0;
+		let consecutiveFailures = 0;
 		while (!signal.aborted) {
 			try {
 				const getUpdatesArgs = {
@@ -1093,23 +1084,15 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 					allowed_updates: ["message", "edited_message"],
 				};
 				// 30 秒 long poll 加余量；没有它，静默的隧道会把轮询永远挂住。
-				let updates: TelegramUpdate[];
-				try {
-					updates = await callTelegram<TelegramUpdate[]>("getUpdates", getUpdatesArgs, {
-						signal: deadline(2 * REQUEST_TIMEOUT_MS),
-					});
-				} catch (error) {
-					// 代理换节点/连接被重置时只会抖一下（"fetch failed"）。立刻重试一次，
-					// 仍失败才当作断线；否则状态条每次抖动都闪红，看着像真断联。
-					if (signal.aborted) throw error;
-					const text = error instanceof Error ? error.message : String(error);
-					if (text.startsWith("Conflict") || text.includes("terminated by other getUpdates")) throw error;
-					await new Promise((resolve) => setTimeout(resolve, 500));
-					updates = await callTelegram<TelegramUpdate[]>("getUpdates", getUpdatesArgs, {
-						signal: deadline(2 * REQUEST_TIMEOUT_MS),
-					});
-				}
+				// 瞬时抖动（代理换节点/连接被重置）由连接层在 500ms 后重试一次吸收；
+				// 长轮询只重试一次，别在死路由上把恢复窗口拖太长。
+				const updates = await callTelegram<TelegramUpdate[]>("getUpdates", getUpdatesArgs, {
+					signal,
+					timeoutMs: 2 * REQUEST_TIMEOUT_MS,
+					maxNetworkRetries: 1,
+				});
 				conflicts = 0;
+				consecutiveFailures = 0;
 				lastPollError = undefined;
 				for (const update of updates) {
 					config.lastUpdateId = update.update_id;
@@ -1118,9 +1101,10 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 				}
 			} catch (error) {
 				if (signal.aborted) return;
-				if (error instanceof DOMException && error.name === "AbortError") return;
-				const message = error instanceof Error ? error.message : String(error);
-				if (message.startsWith("Conflict") || message.includes("terminated by other getUpdates")) {
+				const failure = error instanceof TelegramApiError ? error : new TelegramApiError(classifyError(error, signal.aborted));
+				if (failure.kind === "aborted") return;
+				const message = failure.message;
+				if (failure.kind === "conflict" || message.startsWith("Conflict") || message.includes("terminated by other getUpdates")) {
 					// 409 有两个来源：另一个进程在轮询（上次被中途抛弃的 long poll 也算），
 					// 或上一个 webhook 没清干净。两者都可能自行消失，所以先退避重试，
 					// 连续多次拿不到才真的让开。
@@ -1133,15 +1117,18 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 					updateStatus(ctx);
 					await new Promise((resolve) => setTimeout(resolve, 2000 * conflicts));
 					try {
-						await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal: deadline(REQUEST_TIMEOUT_MS) });
+						await callTelegram("deleteWebhook", { drop_pending_updates: false }, { signal, timeoutMs: REQUEST_TIMEOUT_MS, maxNetworkRetries: 0 });
 					} catch {
 						// 忽略：下一次 getUpdates 会再报
 					}
 					continue;
 				}
+				consecutiveFailures++;
 				lastPollError = message;
 				updateStatus(ctx);
-				await new Promise((resolve) => setTimeout(resolve, 3000));
+				// 指数退避加抖动：3s → 6s → 12s → 24s → 封顶 30s；别用固定间隔敲打已死的路由。
+				// 路由切换（如有）由连接层独立触发，通知走 client.onSwitch。
+				await new Promise((resolve) => setTimeout(resolve, pollBackoffMs(consecutiveFailures)));
 			}
 		}
 	}
@@ -1212,12 +1199,14 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 				`bot: ${config.botUsername ? `@${config.botUsername}` : "not configured"}`,
 				`allowed user: ${config.allowedUserId ?? "not paired"}`,
 				`polling: ${pollingPromise ? "running" : "stopped"}`,
-				`proxy: ${proxyDescription()}`,
+				`routes: ${client.ladderDescription()}`,
+				`active proxy: ${client.proxyDescription()}`,
+				...client.switchesDescription(),
 				`asr: ${config.asr ? `${config.asr.model} @ ${config.asr.baseUrl}` : "off"}`,
 				`active telegram turn: ${activeTelegramTurn ? "yes" : "no"}`,
 				`queued telegram turns: ${queuedTelegramTurns.length}`,
 				`auto-connect: ${config.autoConnect === false ? "off" : "on"}`,
-			];
+			].filter(Boolean);
 			ctx.ui.notify(status.join(" | "), "info");
 		},
 	});
@@ -1245,32 +1234,42 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 	});
 
 	pi.registerCommand("telegram-proxy", {
-		description: "Set the proxy used for Telegram (empty = direct)",
+		description: "Set the proxy(es) used for Telegram (comma/space separated ladder, empty = direct)",
 		handler: async (_args, ctx) => {
-			const current = config.proxy ? normalizeProxyUrl(config.proxy) : "";
-			const input = await ctx.ui.input("Proxy URL (empty = no proxy)", current || "e.g. http://127.0.0.1:7890");
+			const current = config.proxy ? parseProxyList(config.proxy).join(", ") : "";
+			const input = await ctx.ui.input(
+				"Proxy ladder (first = preferred; empty = no proxy)",
+				current || "e.g. http://127.0.0.1:7890, http://127.0.0.1:7891",
+			);
 			if (input === undefined) return;
-			const trimmed = input.trim();
-			if (!trimmed) {
+			const candidates = parseProxyList(input);
+			if (candidates.length === 0) {
 				delete config.proxy;
+				client.resetRoute();
 				await writeConfig(config);
-				ctx.ui.notify(`Telegram proxy cleared: ${proxyDescription()}`, "info");
+				ctx.ui.notify(`Telegram proxy cleared: ${client.proxyDescription()}`, "info");
 				return;
 			}
-			const value = normalizeProxyUrl(trimmed);
 			// Bun 只支持 http(s) 代理；socks 存进去只会让桥接永久报 UnsupportedProxyProtocol。
-			if (!/^https?:\/\//i.test(value)) {
-				ctx.ui.notify(`Telegram proxy must be an http(s) URL, got: ${value}`, "error");
+			const bad = candidates.filter((candidate) => !/^https?:\/\//i.test(candidate));
+			if (bad.length > 0) {
+				ctx.ui.notify(`Telegram proxies must be http(s) URLs, got: ${bad.join(", ")}`, "error");
 				return;
 			}
 			// 先验证再保存，但结果只用来提示：不通也照原样写入，不自动改选别的地址。
-			const reachable = await checkProxy(value);
-			config.proxy = value;
+			// 候选的真正试错交给运行时的路由梯子（连续失败自动切下一个，见 client.ts）。
+			const checks = await Promise.all(candidates.map(async (candidate) => `${candidate}${(await checkProxy(candidate)) ? "" : " (unreachable)"}`));
+			const unreachable = checks.filter((entry) => entry.includes("(unreachable)"));
+			config.proxy = candidates.join(", ");
+			client.resetRoute();
 			await writeConfig(config);
-			ctx.ui.notify(
-				reachable ? `Telegram proxy: ${value}` : `Telegram proxy saved but not reachable right now: ${value} (re-run /telegram-proxy to change it)`,
-				reachable ? "info" : "warning",
-			);
+			if (unreachable.length === candidates.length) {
+				ctx.ui.notify(`Telegram proxy ladder saved but none reachable right now: ${checks.join(", ")}`, "warning");
+			} else if (unreachable.length > 0) {
+				ctx.ui.notify(`Telegram proxy ladder: ${checks.join(", ")} — unreachable ones still saved as fallbacks`, "warning");
+			} else {
+				ctx.ui.notify(`Telegram proxy ladder: ${checks.join(", ")}`, "info");
+			}
 		},
 	});
 
