@@ -20,7 +20,7 @@ test("posts multipart to the endpoint and reads text", async () => {
 	const text = await transcribeAudio(path, "voice.ogg", asr, async (url, init) => {
 		seen = {
 			url,
-			auth: (init?.headers as Record<string, string>).authorization,
+			auth: (init?.headers as Record<string, string>).authorization ?? null,
 			signal: init?.signal as AbortSignal,
 		};
 		return new Response(JSON.stringify({ text: " 你好 " }));
