@@ -4,7 +4,9 @@ import {
 	isLoopbackUrl,
 	matchesNoProxy,
 	normalizeProxyUrl,
+	parseProxyList,
 	resolveEnvProxy,
+	resolveProxyCandidates,
 	resolveProxyFor,
 	withLoopbackNoProxy,
 } from "./proxy.ts";
@@ -121,4 +123,52 @@ test("isLoopbackUrl catches local targets only", () => {
 	expect(isLoopbackUrl("http://localhost.evil.com/")).toBe(false);
 	expect(isLoopbackUrl("http://127.0.0.1.nip.io/")).toBe(false);
 	expect(isLoopbackUrl("not a url")).toBe(false);
+});
+
+test("parseProxyList splits on commas/spaces, normalizes, dedupes, drops socks", () => {
+	expect(parseProxyList(undefined)).toEqual([]);
+	expect(parseProxyList("")).toEqual([]);
+	expect(parseProxyList("  ")).toEqual([]);
+	expect(parseProxyList("http://a:1, http://b:2")).toEqual(["http://a:1", "http://b:2"]);
+	expect(parseProxyList("a:1 b:2\ta:1")).toEqual(["http://a:1", "http://b:2"]);
+	expect(parseProxyList("socks5://c:3, d:4")).toEqual(["http://d:4"]);
+	expect(parseProxyList("http://a:1,, http://a:1")).toEqual(["http://a:1"]);
+	expect(parseProxyList("HTTP://A:1")).toEqual(["HTTP://A:1"]);
+});
+
+test("resolveProxyCandidates: config ladder then env then direct, deduped", () => {
+	const url = "https://api.telegram.org";
+	expect(resolveProxyCandidates(url, "a:1, b:2", env({ HTTPS_PROXY: "env:9" }))).toEqual([
+		{ url: "http://a:1", source: "config[0]" },
+		{ url: "http://b:2", source: "config[1]" },
+		{ url: "http://env:9", source: "env" },
+		{ source: "direct" },
+	]);
+	// env 代理与配置重复时不再排进梯子
+	expect(resolveProxyCandidates(url, "env:9", env({ HTTPS_PROXY: "env:9" }))).toEqual([
+		{ url: "http://env:9", source: "config[0]" },
+		{ source: "direct" },
+	]);
+	// 无配置时 env → direct
+	expect(resolveProxyCandidates(url, undefined, env({ HTTPS_PROXY: "env:9" }))).toEqual([
+		{ url: "http://env:9", source: "env" },
+		{ source: "direct" },
+	]);
+	// 什么都没有就只剩直连
+	expect(resolveProxyCandidates(url, undefined, env({}))).toEqual([{ source: "direct" }]);
+});
+
+test("resolveProxyCandidates: NO_PROXY and loopback collapse to direct", () => {
+	expect(resolveProxyCandidates("https://api.telegram.org", "a:1", env({ NO_PROXY: "api.telegram.org" }))).toEqual([
+		{ source: "direct" },
+	]);
+	expect(resolveProxyCandidates("http://127.0.0.1:8000/v1", "a:1", env({}))).toEqual([{ source: "direct" }]);
+	expect(resolveProxyCandidates("not a url", "a:1", env({}))).toEqual([{ source: "direct" }]);
+});
+
+test("resolveProxyCandidates: http targets pick HTTP_PROXY branch", () => {
+	expect(resolveProxyCandidates("http://example.com", undefined, env({ HTTP_PROXY: "h:1", HTTPS_PROXY: "s:1" }))).toEqual([
+		{ url: "http://h:1", source: "env" },
+		{ source: "direct" },
+	]);
 });

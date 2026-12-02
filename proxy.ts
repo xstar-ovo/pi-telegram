@@ -79,6 +79,62 @@ export function isLoopbackUrl(url: string): boolean {
 	}
 }
 
+// —— 故障切换用的候选梯子 ——
+
+export interface ProxyCandidate {
+	/** 代理地址；undefined 表示直连。 */
+	url?: string;
+	/** 来源标注：config[0]、config[1]、env、direct。 */
+	source: string;
+}
+
+/** 解析用户输入的代理列表：逗号或空格分隔，逐个补协议，只保留 http(s)（socks5 一律忽略）。 */
+export function parseProxyList(value: string | undefined): string[] {
+	if (!value?.trim()) return [];
+	const seen = new Set<string>();
+	const entries: string[] = [];
+	for (const part of value.split(/[,\s]+/)) {
+		const normalized = httpProxy(normalizeProxyUrl(part));
+		if (!normalized || seen.has(normalized)) continue;
+		seen.add(normalized);
+		entries.push(normalized);
+	}
+	return entries;
+}
+
+/**
+ * 按优先级返回该 URL 的全部路由候选：config 列表（按序）→ env → 直连。
+ * NO_PROXY 命中或回环地址时只有直连一条。与 resolveProxyFor 的单选语义一致，只是展开成梯子。
+ */
+export function resolveProxyCandidates(
+	url: string,
+	configured: string | undefined,
+	env: Record<string, string | undefined> = process.env,
+): ProxyCandidate[] {
+	const direct: ProxyCandidate = { source: "direct" };
+	if (isLoopbackUrl(url)) return [direct];
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return [direct];
+	}
+	// NO_PROXY 优先级最高：Bun 对显式 `proxy` 参数也执行同样的判断，这里保持一致。
+	const port = parsed.port || (parsed.protocol === "http:" ? "80" : "443");
+	if (hostBypassesProxy(parsed.hostname, env, port)) return [direct];
+	const candidates: ProxyCandidate[] = [];
+	const seen = new Set<string>();
+	for (const [index, entry] of parseProxyList(configured).entries()) {
+		seen.add(entry);
+		candidates.push({ url: entry, source: `config[${index}]` });
+	}
+	const envProxy = httpProxy(resolveEnvProxy(parsed.hostname, env, parsed.protocol === "http:" ? HTTP_PROXY_KEYS : HTTPS_PROXY_KEYS));
+	// env 代理若与配置里的某个候选相同，就不重复排进梯子（从 A 切到 A 毫无意义）。
+	if (envProxy && !seen.has(envProxy)) candidates.push({ url: envProxy, source: "env" });
+	candidates.push(direct);
+	return candidates;
+}
+
 /** 实际使用的代理：NO_PROXY > 显式配置 > 环境变量 > 直连；回环地址永远直连。不做任何探测。 */
 export function resolveProxyFor(
 	url: string,
