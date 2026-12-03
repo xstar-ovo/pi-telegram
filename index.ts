@@ -179,7 +179,6 @@ const POLL_RETRY_MAX_MS = 30_000;
 // pi TUI 的 /telegram-* 从 Telegram 发出不会生效，不要写进来。
 const TELEGRAM_BOT_COMMANDS = [
 	{ command: "status", description: "Show session usage and context" },
-	{ command: "compact", description: "Compact the conversation" },
 	{ command: "stop", description: "Abort the current turn" },
 	{ command: "help", description: "List available commands" },
 ] as const;
@@ -930,24 +929,6 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			return;
 		}
 
-		if (lower === "/compact") {
-			if (!ctx.isIdle()) {
-				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Cannot compact while pi is busy. Send \"stop\" first.");
-				return;
-			}
-			ctx.compact({
-				onComplete: () => {
-					void sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Compaction completed.");
-				},
-				onError: (error) => {
-					const message = error instanceof Error ? error.message : String(error);
-					void sendTextReply(firstMessage.chat.id, firstMessage.message_id, `Compaction failed: ${message}`);
-				},
-			});
-			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Compaction started.");
-			return;
-		}
-
 		if (lower === "/status") {
 			let totalInput = 0;
 			let totalOutput = 0;
@@ -969,13 +950,14 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			if (ctx.model) {
 				lines.push(`Model: ${ctx.model.provider}/${ctx.model.id}`);
 			}
-			const tokenParts: string[] = [];
-			if (totalInput) tokenParts.push(`↑${formatTokens(totalInput)}`);
-			if (totalOutput) tokenParts.push(`↓${formatTokens(totalOutput)}`);
-			if (totalCacheRead) tokenParts.push(`R${formatTokens(totalCacheRead)}`);
-			if (totalCacheWrite) tokenParts.push(`W${formatTokens(totalCacheWrite)}`);
-			if (tokenParts.length > 0) {
-				lines.push(`Usage: ${tokenParts.join(" ")}`);
+			const usageLines: [string, number][] = [
+				["Input tokens", totalInput],
+				["Output tokens", totalOutput],
+				["Cache read tokens", totalCacheRead],
+				["Cache write tokens", totalCacheWrite],
+			];
+			for (const [label, value] of usageLines) {
+				if (value) lines.push(`${label}: ${formatTokens(value)}`);
 			}
 			const usingSubscription = ctx.model ? ctx.modelRegistry.isUsingOAuth(ctx.model) : false;
 			if (totalCost || usingSubscription) {
@@ -984,7 +966,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			if (usage) {
 				const contextWindow = usage.contextWindow ?? ctx.model?.contextWindow ?? 0;
 				const percent = usage.percent !== null ? `${usage.percent.toFixed(1)}%` : "?";
-				lines.push(`Context: ${percent}/${formatTokens(contextWindow)}`);
+				lines.push(`Context: ${percent} of ${formatTokens(contextWindow)}`);
 			} else {
 				lines.push("Context: unknown");
 			}
@@ -999,7 +981,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /compact, /stop, /help. Tap / in Telegram to open the command menu.`,
+				`Send me a message and I will forward it to pi. Commands: /status, /stop, /help. Tap / in Telegram to open the command menu.`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
