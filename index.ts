@@ -175,6 +175,14 @@ const MAX_CONFLICT_RETRIES = 5;
 // 轮询持续失败时的退避：3s → 6s → 12s → 24s → 封顶 30s（带抖动，见 pollBackoffMs）。
 const POLL_RETRY_BASE_MS = 3_000;
 const POLL_RETRY_MAX_MS = 30_000;
+// 手机输入框 "/" 菜单（setMyCommands）。只放桥接层真正拦截的命令；
+// pi TUI 的 /telegram-* 从 Telegram 发出不会生效，不要写进来。
+const TELEGRAM_BOT_COMMANDS = [
+	{ command: "status", description: "Show session usage and context" },
+	{ command: "compact", description: "Compact the conversation" },
+	{ command: "stop", description: "Abort the current turn" },
+	{ command: "help", description: "List available commands" },
+] as const;
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -991,7 +999,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /compact, stop.`,
+				`Send me a message and I will forward it to pi. Commands: /status, /compact, /stop, /help. Tap / in Telegram to open the command menu.`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
@@ -1136,6 +1144,18 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 		}
 	}
 
+	// 把命令菜单注册到 Telegram（手机输入框 "/" 和菜单按钮都读这份列表）。
+	// 尽力而为：失败只提示一次，不影响轮询。
+	async function syncCommandMenu(): Promise<void> {
+		if (!config.botToken) return;
+		try {
+			await callTelegram("setMyCommands", { commands: TELEGRAM_BOT_COMMANDS });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			lastUiCtx?.ui.notify(`Telegram command menu sync failed: ${message}`, "warning");
+		}
+	}
+
 	async function startPolling(ctx: ExtensionContext): Promise<void> {
 		// 同步占位：两个调用在这里重叠会各自起一个 pollLoop（其中一个收到 409），
 		// 随后互相清掉对方的清理逻辑，留下一个谁都停不掉的循环。
@@ -1151,6 +1171,8 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			pollingPromise = undefined;
 			updateStatus(ctx);
 		});
+		// 命令菜单是账号级配置，注册一次即可；失败不影响轮询。
+		void syncCommandMenu();
 		updateStatus(ctx);
 	}
 
