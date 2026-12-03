@@ -178,9 +178,9 @@ const POLL_RETRY_MAX_MS = 30_000;
 // 手机输入框 "/" 菜单（setMyCommands）。只放桥接层真正拦截的命令；
 // pi TUI 的 /telegram-* 从 Telegram 发出不会生效，不要写进来。
 const TELEGRAM_BOT_COMMANDS = [
-	{ command: "status", description: "Show session usage and context" },
-	{ command: "stop", description: "Abort the current turn" },
-	{ command: "help", description: "List available commands" },
+	{ command: "status", description: "查看会话用量与上下文" },
+	{ command: "stop", description: "中止当前回复" },
+	{ command: "help", description: "查看可用命令" },
 ] as const;
 
 const SYSTEM_PROMPT_SUFFIX = `
@@ -973,7 +973,8 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			if (lines.length === 0) {
 				lines.push("No usage data yet.");
 			}
-			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, lines.join("\n"));
+			// rich markdown 把单个换行当 soft break 折成空格，指标间用空行才能保证换行。
+			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, lines.join("\n\n"));
 			return;
 		}
 
@@ -981,7 +982,7 @@ function isAudioFile(file: DownloadedTelegramFile): boolean {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /stop, /help. Tap / in Telegram to open the command menu.`,
+				`直接发消息给我，我会转发给 pi 处理。可用命令：/status 查看用量、/stop 中止当前回复。在输入框点 / 可打开命令菜单。`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
